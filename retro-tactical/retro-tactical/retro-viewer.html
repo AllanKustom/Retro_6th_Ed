@@ -1,0 +1,1693 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Retro Tactical - mission setup</title>
+<style>
+  *{box-sizing:border-box}
+  body{font:13px system-ui,sans-serif;margin:0;background:#1d2127;color:#e8e8e8;display:flex;flex-direction:column;height:100vh}
+  header{display:flex;gap:12px;align-items:center;padding:8px 14px;background:#2a3038;flex-wrap:wrap}
+  main{display:flex;flex:1;min-height:0}
+  #left{flex:1;min-width:0;display:flex;flex-direction:column}
+  #info{padding:7px 14px;min-height:30px;background:#232830}
+  #wrap{overflow:auto;flex:1;padding:0 8px 8px}
+  canvas{max-width:100%;height:auto;background:#000;cursor:crosshair;display:block}
+  #side{width:360px;overflow:auto;background:#262b33;padding:10px 12px;border-left:1px solid #3a414b}
+  h3{margin:14px 0 6px;font-size:13px;color:#9fc3ff;text-transform:uppercase;letter-spacing:.04em}
+  h3:first-child{margin-top:0}
+  select,input,button{font:inherit;background:#1d2127;color:#e8e8e8;border:1px solid #4a525e;border-radius:4px;padding:3px 6px}
+  button{cursor:pointer;background:#34506e} button:hover{background:#41648a}
+  select{max-width:100%} .row{display:flex;gap:6px;align-items:center;margin:4px 0;flex-wrap:wrap}
+  small,.muted{opacity:.7} .box{background:#1d2127;border-radius:6px;padding:7px 9px;margin:6px 0;line-height:1.4}
+  .chip{display:inline-block;min-width:34px;text-align:center;padding:3px 5px;margin:2px;border-radius:3px;border:2px solid #0006;cursor:pointer;font-weight:600;font-size:12px}
+  .chip.armed{outline:3px solid #ffd54a} .chip.done{opacity:.35}
+  .bad{color:#ff8a80} .good{color:#8be28b}
+</style></head>
+<body>
+<header>
+  <strong>Retro Tactical</strong>
+  <label>Load your files (boards, Squad Leader module, extensions): <input id="files" type="file" multiple></label>
+  <label><input type="radio" name="mode" value="setup" checked> Setup</label>
+  <label><input type="radio" name="mode" value="inspect"> Inspect (range / LOS)</label>
+  <label><input id="grid" type="checkbox" checked> grid</label>
+  <small>Everything stays in your browser; nothing is uploaded.</small>
+</header>
+<main>
+  <div id="left"><div id="info">Load your Squad Leader boards zip to begin, then choose a mission on the right.</div>
+    <div id="wrap"><canvas id="board" width="1800" height="645"></canvas></div></div>
+  <div id="side"></div>
+</main>
+<script>
+(() => {
+
+// ---- import/javaSer ----
+const SC_WRITE_METHOD = 0x01, SC_EXTERNALIZABLE = 0x04, SC_ENUM = 0x10;
+function readJavaSerialized(buf) {
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    const td = new TextDecoder('utf-8');
+    let p = 0;
+    const handles = [];
+    const u8 = () => buf[p++];
+    const i16 = () => { const v = dv.getInt16(p); p += 2; return v; };
+    const u16 = () => { const v = dv.getUint16(p); p += 2; return v; };
+    const i32 = () => { const v = dv.getInt32(p); p += 4; return v; };
+    const utf = () => { const n = u16(); const s = td.decode(buf.subarray(p, p + n)); p += n; return s; };
+    if (u16() !== 0xaced)
+        throw new Error('not a Java serialization stream');
+    u16(); // version
+    function classDesc() {
+        const tc = u8();
+        if (tc === 0x70)
+            return null;
+        if (tc === 0x71)
+            return handles[i32() - 0x7e0000];
+        if (tc !== 0x72)
+            throw new Error('bad classdesc tc ' + tc.toString(16));
+        const d = { name: utf(), flags: 0, fields: [], superDesc: null };
+        p += 8; // serialVersionUID
+        handles.push(d);
+        d.flags = u8();
+        const n = u16();
+        for (let i = 0; i < n; i++) {
+            const type = String.fromCharCode(u8());
+            const name = utf();
+            if (type === 'L' || type === '[') {
+                content();
+            } // class name string (consumes a handle slot if new)
+            d.fields.push({ type, name });
+        }
+        while (buf[p] !== 0x78)
+            content(); // class annotations
+        p++;
+        d.superDesc = classDesc();
+        return d;
+    }
+    function prim(t) {
+        switch (t) {
+            case 'B': return dv.getInt8(p++);
+            case 'C': return u16();
+            case 'D': {
+                const v = dv.getFloat64(p);
+                p += 8;
+                return v;
+            }
+            case 'F': {
+                const v = dv.getFloat32(p);
+                p += 4;
+                return v;
+            }
+            case 'I': return i32();
+            case 'J': {
+                const v = Number(dv.getBigInt64(p));
+                p += 8;
+                return v;
+            }
+            case 'S': return i16();
+            case 'Z': return u8() !== 0;
+            default: throw new Error('bad prim ' + t);
+        }
+    }
+    function array(desc) {
+        const n = i32();
+        const et = desc.name[1];
+        if (et === 'B') {
+            const a = buf.slice(p, p + n);
+            p += n;
+            handles.push(a);
+            return a;
+        }
+        const arr = [];
+        handles.push(arr);
+        for (let i = 0; i < n; i++)
+            arr.push((et === 'L' || et === '[') ? content() : prim(et));
+        return arr;
+    }
+    function object() {
+        const desc = classDesc();
+        if (desc.flags & SC_ENUM) {
+            const name = content();
+            const e = { __class: desc.name, fields: { name }, annotations: [] };
+            handles.push(e);
+            return e;
+        }
+        const obj = { __class: desc.name, fields: {}, annotations: [] };
+        handles.push(obj);
+        const chain = [];
+        for (let d = desc; d; d = d.superDesc)
+            chain.unshift(d);
+        for (const d of chain) {
+            if (d.flags & SC_EXTERNALIZABLE)
+                throw new Error('externalizable not supported: ' + d.name);
+            for (const f of d.fields)
+                obj.fields[f.name] = (f.type === 'L' || f.type === '[') ? content() : prim(f.type);
+            if (d.flags & SC_WRITE_METHOD) {
+                while (buf[p] !== 0x78)
+                    obj.annotations.push(content());
+                p++;
+            }
+        }
+        return obj;
+    }
+    function content() {
+        const tc = u8();
+        switch (tc) {
+            case 0x70: return null;
+            case 0x71: return handles[i32() - 0x7e0000];
+            case 0x72:
+                p--;
+                return classDesc();
+            case 0x73: return object();
+            case 0x74: {
+                const s = utf();
+                handles.push(s);
+                return s;
+            }
+            case 0x7c: {
+                const n = Number(dv.getBigInt64(p));
+                p += 8;
+                const s = td.decode(buf.subarray(p, p + n));
+                p += n;
+                handles.push(s);
+                return s;
+            }
+            case 0x75: {
+                const d = classDesc();
+                return array(d);
+            }
+            case 0x76: {
+                const d = classDesc();
+                handles.push(d);
+                return d;
+            }
+            case 0x77: {
+                const n = u8();
+                const b = buf.slice(p, p + n);
+                p += n;
+                return b;
+            }
+            case 0x7a: {
+                const n = i32();
+                const b = buf.slice(p, p + n);
+                p += n;
+                return b;
+            }
+            case 0x79:
+                handles.length = 0;
+                return null;
+            case 0x7e: {
+                const d = classDesc();
+                const e = { __class: d.name, fields: { name: null }, annotations: [] };
+                handles.push(e);
+                e.fields.name = content();
+                return e;
+            }
+            default: throw new Error(`unknown tc 0x${tc.toString(16)} at ${p - 1}`);
+        }
+    }
+    return content();
+}
+
+// ---- import/zip ----
+function readZip(buf) {
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    let eocd = -1;
+    for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i--)
+        if (dv.getUint32(i, true) === 0x06054b50) {
+            eocd = i;
+            break;
+        }
+    if (eocd < 0)
+        throw new Error('not a zip file');
+    const count = dv.getUint16(eocd + 10, true);
+    let p = dv.getUint32(eocd + 16, true);
+    const out = new Map();
+    for (let i = 0; i < count; i++) {
+        if (dv.getUint32(p, true) !== 0x02014b50)
+            throw new Error('bad central directory');
+        const method = dv.getUint16(p + 10, true), csize = dv.getUint32(p + 20, true);
+        const nlen = dv.getUint16(p + 28, true), elen = dv.getUint16(p + 30, true), clen = dv.getUint16(p + 32, true);
+        const lho = dv.getUint32(p + 42, true);
+        const name = new TextDecoder().decode(buf.subarray(p + 46, p + 46 + nlen));
+        p += 46 + nlen + elen + clen;
+        if (name.endsWith('/'))
+            continue;
+        out.set(name, {
+            name,
+            async read() {
+                const start = lho + 30 + dv.getUint16(lho + 26, true) + dv.getUint16(lho + 28, true);
+                const raw = buf.subarray(start, start + csize);
+                return method === 0 ? raw.slice() : inflateRaw(raw);
+            },
+        });
+    }
+    return out;
+}
+async function inflateRaw(data) {
+    return pipe(data, new DecompressionStream('deflate-raw'));
+}
+async function gunzip(data) {
+    return pipe(data, new DecompressionStream('gzip'));
+}
+async function pipe(data, ds) {
+    const stream = new Blob([data]).stream().pipeThrough(ds);
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+const isZip = (b) => b.length > 4 && b[0] === 0x50 && b[1] === 0x4b;
+
+// ---- engine/tables ----
+/** Data transcribed from Retro 6th ed. (Minden Games) game tables, pp. 34-37. */
+const IFT_COLUMNS = [1, 2, 4, 6, 8, 12, 16, 20, 24, 30, 36];
+// rows indexed by DR 2..12; each row has one entry per IFT column
+const IFT_RAW = {
+    2: ['10', 'KIA', 'KIA', 'KIA', 'KIA', 'KIA', 'KIA', 'KIA', 'KIA', 'KIA', 'KIA'],
+    3: ['6*', '10', '10', 'KIA', 'KIA', 'KIA', 'KIA', 'KIA', 'KIA', 'KIA', 'KIA'],
+    4: ['--', '6*', '7', '10', '10', '10', 'KIA', 'KIA', 'KIA', 'KIA', 'KIA'],
+    5: ['--', '--', '6*', '7', '8', '9', '10', '10', 'KIA', 'KIA', 'KIA'],
+    6: ['--', '--', '--', '6*', '7', '8', '9', '9', '10', 'KIA', 'KIA'],
+    7: ['--', '--', '--', '--', '6*', '7*', '8', '8', '9', '10', 'KIA'],
+    8: ['--', '--', '--', '--', '--', '--', '6*', '7', '8', '9', '10'],
+    9: ['--', '--', '--', '--', '--', '--', '--', '6*', '7', '8', '9'],
+    10: ['--', '--', '--', '--', '--', '--', '--', '--', '6*', '6*', '7'],
+    11: ['--', '--', '--', '--', '--', '--', '--', '--', '--', '--', '6*'],
+    12: ['--', '--', '--', '--', '--', '--', '--', '--', '--', '--', '--'],
+};
+function parseIftCell(cell) {
+    if (cell === '--')
+        return { kind: 'none', elr: false };
+    if (cell === 'KIA')
+        return { kind: 'kia', elr: false };
+    const elr = cell.endsWith('*');
+    return { kind: 'morale', value: parseInt(cell, 10), elr };
+}
+/** Index of highest column <= factors, or -1 if factors < 1. */
+function iftColumnIndex(factors) {
+    let idx = -1;
+    for (let i = 0; i < IFT_COLUMNS.length; i++)
+        if (factors >= IFT_COLUMNS[i])
+            idx = i;
+    return idx;
+}
+function iftLookup(columnIndex, modifiedDr) {
+    if (columnIndex < 0)
+        return { kind: 'none', elr: false };
+    const dr = Math.min(12, Math.max(2, modifiedDr));
+    return parseIftCell(IFT_RAW[dr][columnIndex]);
+}
+/** Incremental IFT (optional rule, p.38): which column for a given total, needing one die. */
+const INCREMENTAL_NOTE = 'Optional; implemented in a later phase.';
+// ---- Close Combat ----
+// odds ladder, as [attacker, defender] minimums and the kill range (max DR that kills)
+const CC_ODDS = [
+    { label: '1-5+', num: 0, den: 1, killMax: 2 }, // anything worse than 1-4
+    { label: '1-4', num: 1, den: 4, killMax: 3 },
+    { label: '1-2', num: 1, den: 2, killMax: 4 },
+    { label: '1-1', num: 1, den: 1, killMax: 5 },
+    { label: '3-2', num: 3, den: 2, killMax: 6 },
+    { label: '2-1', num: 2, den: 1, killMax: 7 },
+    { label: '3-1', num: 3, den: 1, killMax: 8 },
+    { label: '4-1', num: 4, den: 1, killMax: 9 },
+    { label: '6-1+', num: 6, den: 1, killMax: 10 },
+];
+/** Odds always round down (against the roller): 8 v 7 = 1-1; 7 v 8 = 1-2. */
+function ccOdds(own, enemy) {
+    let best = CC_ODDS[0];
+    for (const o of CC_ODDS) {
+        if (o.num === 0)
+            continue;
+        if (own * o.den >= enemy * o.num)
+            best = o; // own/enemy >= num/den, integer math
+    }
+    return best;
+}
+// ---- Armor Combat ----
+const ARMOR_COLS = 'ABCDEFGHIJK'.split('');
+const A = (s) => s.split(' ').map(v => v === '--' ? 'T' : v === 'x' ? 'X' : parseInt(v, 10));
+const ARMOR_ROWS = {
+    11: A('11 10 9 8 7 6 5 4 3 2 x'),
+    10: A('10 9 8 7 7 6 5 4 3 2 x'),
+    9: A('9 8 8 7 6 5 4 4 3 2 x'),
+    8: A('8 7 7 6 6 5 4 3 3 2 x'),
+    7: A('7 7 6 6 5 5 4 3 3 2 x'),
+    6: A('6 6 5 5 5 4 3 3 2 2 x'),
+    5: A('5 5 4 4 4 3 3 2 2 -- x'),
+    4: A('4 4 3 3 3 3 2 2 -- -- x'),
+    3: A('3 3 3 3 2 2 2 -- -- -- x'),
+    2: A('2 2 2 2 2 2 -- -- -- -- x'),
+    1: A('2 2 2 -- -- -- -- -- -- -- x'),
+    0: A('-- -- -- -- -- -- -- -- -- -- x'),
+};
+function armorLookup(columnIndex, difference) {
+    if (columnIndex > 10)
+        return 'X'; // K or worse: automatic miss
+    const col = Math.max(0, columnIndex); // A or better: use A
+    const row = Math.max(0, Math.min(11, difference));
+    return ARMOR_ROWS[row][col];
+}
+/** Range in hexes -> base column index (C..H). */
+function armorRangeColumn(range) {
+    if (range <= 6)
+        return 2;
+    if (range <= 12)
+        return 3;
+    if (range <= 18)
+        return 4;
+    if (range <= 24)
+        return 5;
+    if (range <= 30)
+        return 6;
+    return 7;
+}
+// ---- Terrain TEM (fire) ----
+const TEM = {
+    open: -1, orchard: 0, road: 0, brush: 0, woods: 1, marsh: 0, wall: 2, hedge: 1,
+    woodenBuilding: 2, stoneBuilding: 3, shellhole: 1, smoke: 1,
+    denseJungle: 2, bamboo: 2,
+};
+
+// ---- import/boardMap ----
+
+
+function classifyTerrain(name) {
+    if (/Rooftop/i.test(name))
+        return 'open';
+    if (/Wooden|Crag/i.test(name))
+        return 'woodenBuilding';
+    if (/Stone|Pillbox/i.test(name))
+        return 'stoneBuilding';
+    if (/Dense Jungle|Bamboo/i.test(name))
+        return 'denseJungle';
+    if (/Woods|Forest|Jungle/i.test(name))
+        return 'woods';
+    if (/Orchard|Palm|Scrub|Hammada|Paddy|Paddies/i.test(name))
+        return 'orchard';
+    if (/Brush|Grain|Cactus|Vineyard/i.test(name))
+        return 'brush';
+    if (/Marsh|Mudflat/i.test(name))
+        return 'marsh';
+    if (/Water|River|Canal|Lake/i.test(name))
+        return 'water';
+    if (/Road|Path|Runway/i.test(name))
+        return 'road';
+    if (/Gully|Stream|Ditch|Wadi/i.test(name))
+        return 'gully';
+    if (/Shell Hole/i.test(name))
+        return 'shellhole';
+    return 'open';
+}
+const f = (o) => o.fields;
+const signed = (v) => (v << 24) >> 24;
+/** Parse a VASL/CASL ".map" file (gzip of a Java-serialized CASL.Map.GameMap). */
+async function parseBoardMap(id, gz) {
+    const root = readJavaSerialized(await gunzip(gz));
+    const r = root.fields;
+    const terrainTypes = r.terrainList.map(t => t
+        ? { name: f(t).name, obstacle: !!f(t).LOSObstacle, hindrance: !!f(t).LOSHindrance, height: f(t).height }
+        : { name: '', obstacle: false, hindrance: false, height: 0 });
+    const hexes = [];
+    for (const col of r.hexGrid)
+        for (const h of col) {
+            if (!h)
+                continue;
+            const loc = f(f(h).centerLocation), t = f(loc.terrain), c = f(f(h).center);
+            hexes.push({ name: loc.name, col: f(h).columnNumber, row: f(h).rowNumber,
+                cx: c.x, cy: c.y, terrainName: t.name,
+                terrainClass: classifyTerrain(t.name), level: f(h).baseHeight });
+        }
+    return { rowPitch: r.gridHeight / ROWS, hasTerrain: true, id, widthPx: r.gridWidth, heightPx: r.gridHeight, hexes,
+        terrainGrid: r.terrainGrid, elevationGrid: r.elevationGrid, terrainTypes };
+}
+// ---------- geometry ----------
+const COLS = 32, ROWS = 10; // standard geomorphic board
+const colPitch = (b) => b.widthPx / COLS;
+const halfRow = (b) => (b.rowPitch ?? b.heightPx / ROWS) / 2;
+/** Hex distance computed from pixel centres (flat-top, odd columns offset half a hex). */
+function hexRange(b, a, c) {
+    const dq = Math.abs(Math.round((a.cx - c.cx) / colPitch(b)));
+    const dv = Math.abs(Math.round((a.cy - c.cy) / halfRow(b)));
+    return dq + Math.max(0, (dv - dq) / 2);
+}
+function hexAt(b, x, y) {
+    let best = null, bd = Infinity;
+    for (const h of b.hexes) {
+        const d = (h.cx - x) ** 2 + (h.cy - y) ** 2;
+        if (d < bd) {
+            bd = d;
+            best = h;
+        }
+    }
+    return best;
+}
+/**
+ * Walk the line between hex centres. A sample blocks if (ground elevation + obstacle height) is above the
+ * straight line between the two units' levels. Samples inside the firing or target hex are ignored.
+ * Counts hindrance terrain (orchards, etc.) crossed. This is an approximation of VASL's LOS, not a
+ * rules-exact implementation; it will be refined against known ASL LOS cases.
+ */
+function lineOfSight(b, from, to) {
+    if (!b.hasTerrain)
+        return { unknown: true, clear: true, hindrances: 0 };
+    const dx = to.cx - from.cx, dy = to.cy - from.cy;
+    const steps = Math.max(1, Math.ceil(Math.hypot(dx, dy)));
+    let hindrances = 0, lastHind = false;
+    for (let i = 1; i < steps; i++) {
+        const t = i / steps, x = Math.round(from.cx + dx * t), y = Math.round(from.cy + dy * t);
+        if (x < 0 || y < 0 || x >= b.widthPx || y >= b.heightPx)
+            continue;
+        const here = hexAt(b, x, y);
+        if (here === from || here === to)
+            continue;
+        const tt = b.terrainTypes[b.terrainGrid[x][y]];
+        const elev = signed(b.elevationGrid[x][y]);
+        const top = elev + (tt?.obstacle ? tt.height : 0);
+        const lineH = from.level + t * (to.level - from.level);
+        if (top > lineH)
+            return { clear: false, blockedAt: { x, y, terrain: tt?.name ?? '?' }, hindrances };
+        const hind = !!tt?.hindrance;
+        if (hind && !lastHind)
+            hindrances++;
+        lastHind = hind;
+    }
+    return { clear: true, hindrances };
+}
+// ---------- boards without terrain data ----------
+const colName = (c) => (c < 26 ? String.fromCharCode(65 + c) : String.fromCharCode(65 + c - 26).repeat(2));
+/** Standard geomorphic-board grid (columns A..GG, 10 rows) for a picture with no .map file. Terrain unknown. */
+function syntheticBoard(id, widthPx, heightPx) {
+    const cp = widthPx / COLS, rh = heightPx / ROWS, hexes = [];
+    for (let c = 0; c <= COLS; c++)
+        for (let r = c % 2 ? 0 : 1; r <= ROWS; r++) {
+            const cy = c % 2 ? r * rh : (r - 1) * rh + rh / 2;
+            hexes.push({ name: colName(c) + r, col: c, row: c % 2 ? r : r - 1, cx: Math.round(c * cp), cy: Math.round(cy),
+                terrainName: 'unknown (no terrain data)', terrainClass: 'open', level: 0 });
+        }
+    return { rowPitch: rh, hasTerrain: false, id, widthPx, heightPx, hexes, terrainGrid: [], elevationGrid: [], terrainTypes: [] };
+}
+
+// ---- import/mergeBoards ----
+/**
+ * Join boards long-side to long-side (stacked top to bottom in the landscape layout).
+ * Terrain/elevation grids are concatenated so line of sight works across the seams.
+ * Hex names stay per-board ("D2") and each hex gets boardIdx/boardId. No rotation or flipping yet.
+ */
+function mergeBoards(boards) {
+    if (boards.length === 1)
+        return { ...boards[0], hexes: boards[0].hexes.map(h => ({ ...h, boardIdx: 0, boardId: boards[0].id })) };
+    const W = boards[0].widthPx, H = boards[0].heightPx;
+    const types = [{ name: 'Open Ground', obstacle: false, hindrance: false, height: 0 }];
+    const keyOf = (t) => `${t.name}|${t.obstacle}|${t.hindrance}|${t.height}`;
+    const index = new Map([[keyOf(types[0]), 0]]);
+    const hexes = [];
+    const tg = Array.from({ length: W }, () => new Uint8Array(H * boards.length));
+    const eg = Array.from({ length: W }, () => new Uint8Array(H * boards.length));
+    boards.forEach((b, i) => {
+        const remap = b.terrainTypes.map(t => { const k = keyOf(t); if (!index.has(k)) {
+            index.set(k, types.length);
+            types.push(t);
+        } return index.get(k); });
+        for (const h of b.hexes)
+            hexes.push({ ...h, cy: h.cy + i * H, boardIdx: i, boardId: b.id });
+        if (b.hasTerrain)
+            for (let x = 0; x < W; x++) {
+                const src = b.terrainGrid[x], eSrc = b.elevationGrid[x];
+                for (let y = 0; y < H; y++) {
+                    tg[x][i * H + y] = remap[src[y]] ?? 0;
+                    eg[x][i * H + y] = eSrc[y];
+                }
+            }
+    });
+    return { rowPitch: H / 10, hasTerrain: boards.some(b => b.hasTerrain), id: boards.map(b => b.id).join('+'), widthPx: W, heightPx: H * boards.length, hexes, terrainGrid: tg, elevationGrid: eg, terrainTypes: types };
+}
+
+// ---- import/vmodParse ----
+const decodeXml = (s) => s.replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+function parsePieceSlots(xml, files) {
+    const out = [];
+    const groupStack = [];
+    const tag = /<(\/?)(VASSAL\.build\.widget\.(?:ListWidget|TabWidget|BoxWidget|PanelWidget|PieceSlot))\b([^>]*?)(\/?)>/g;
+    let m;
+    while ((m = tag.exec(xml))) {
+        const [, closing, kind, attrs, selfClose] = m;
+        const attr = (n) => { const a = new RegExp(`\\b${n}="([^"]*)"`).exec(attrs); return a ? decodeXml(a[1]) : ''; };
+        if (kind.endsWith('PieceSlot')) {
+            if (closing || selfClose)
+                continue;
+            const end = xml.indexOf('</VASSAL.build.widget.PieceSlot>', tag.lastIndex);
+            const def = decodeXml(xml.slice(tag.lastIndex, end));
+            const images = new Set();
+            for (const emb of def.split(/emb2;/).slice(1)) {
+                // image lists are comma separated tokens in a ';' field; keep tokens that look like file names
+                for (const tok of emb.split(/[;\t\\]/))
+                    for (const part of tok.split(',')) {
+                        const t = part.trim();
+                        if (/\.(gif|png|jpe?g)$/i.test(t) || /^[A-Za-z][\w\- ]*\d[\w\- ]*$/.test(t) && t.length > 4)
+                            images.add(t);
+                    }
+            }
+            const protos = [...def.matchAll(/prototype;([^\t\\]+)/g)].map(x => x[1]);
+            let front, broken;
+            if (files)
+                for (const emb of def.split(/emb2;/).slice(1)) {
+                    const tk = emb.split(/[\t\\]/)[0].split(';'); // fields of this embellishment layer
+                    for (let i = 0; i + 1 < tk.length; i++) {
+                        const imgs = tk[i].split(','), names = tk[i + 1].split(',');
+                        if (imgs.length !== names.length)
+                            continue;
+                        imgs.forEach((im, k) => {
+                            if (/^transparent(\.gif)?$/i.test(im.trim()))
+                                return;
+                            const f = resolveImage(im.trim(), files);
+                            if (!f)
+                                return;
+                            if (names[k].trim() === '')
+                                front ??= f;
+                            else if (/broken/i.test(names[k]))
+                                broken ??= f;
+                        });
+                    }
+                }
+            out.push({ front, broken, name: attr('entryName'), gpid: attr('gpid'), width: +attr('width') || 0, height: +attr('height') || 0,
+                images: [...images], prototypes: protos, group: groupStack.filter(Boolean).join(' / ') });
+            tag.lastIndex = end;
+        }
+        else if (!selfClose) {
+            if (closing)
+                groupStack.pop();
+            else
+                groupStack.push(attr('entryName') || attr('name'));
+        }
+    }
+    return out;
+}
+/** Resolve an image token against the module's images/ file list (tries common extensions). */
+function resolveImage(token, files) {
+    if (files.has(token))
+        return token;
+    for (const ext of ['.gif', '.png'])
+        if (files.has(token + ext))
+            return token + ext;
+    return null;
+}
+/** Best-effort classification from names like "4-6-7  1st Line " or "8-1". */
+function classifyPiece(name) {
+    const sq = /^(\d+)-(\d+)-(\d+)\s*(.*)$/.exec(name.trim());
+    if (sq)
+        return { type: 'squad', fp: +sq[1], range: +sq[2], morale: +sq[3], quality: sq[4].trim() };
+    const ld = /^(\d+)-(\d+)$/.exec(name.trim());
+    if (ld)
+        return { type: 'leader', morale: +ld[1], mod: +ld[2] };
+    return { type: 'other' };
+}
+
+// ---- import/catalog ----
+const NATION_WORDS = {
+    Germany: ['german'], USSR: ['russian'], USA: ['american'], USMC: ['marine', 'american'], Britain: ['british'], France: ['french'],
+    Italy: ['italian'], Japan: ['japan'], Finland: ['finn'], AxisMinor: ['rumanian', 'romanian', 'hungarian', 'bulgarian', 'axis minor'],
+    AlliedMinor: ['polish', 'norweg', 'allied minor', 'greek', 'yugoslav'], China: ['chinese'],
+};
+const SW_NAMES = {
+    'LMG': ['LMG'], 'MMG': ['MMG'], 'HMG': ['HMG'], '.50 cal MG': ['HMG (.50)', '.50', 'HMG'], 'Flamethrower': ['FT'], 'Demo Charge': ['DC'],
+    'Anti-Tank Rifle': ['ATR'], 'Bazooka': ['Baz'], 'Panzerschreck': ['Pzsch', 'Pschreck', 'Pzschreck', 'PSK'], 'Panzerfaust': ['Pf'], 'PIAT': ['PIAT'],
+};
+const norm = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+const inNation = (p, n) => NATION_WORDS[n].some(w => p.group.toLowerCase().includes(w));
+const hasArt = (p) => !!(p.front ?? p.images[0]);
+function matchCounter(cat, nation, kind, label) {
+    const C = cat.counters.filter(hasArt);
+    const pick = (a) => a.find(p => !/\bss\b|\(black\)/i.test(p.group)) ?? a[0] ?? null; // prefer regular army over SS variants
+    switch (kind) {
+        case 'squad': return pick(C.filter(p => inNation(p, nation) && /MMC/i.test(p.group) && new RegExp(`^${label}(\\s|$)`).test(p.name.trim())));
+        case 'leader': return pick(C.filter(p => inNation(p, nation) && /SMC/i.test(p.group) && p.name.trim() === label));
+        case 'sw': {
+            const names = SW_NAMES[label] ?? [label];
+            for (const nm of names) {
+                const hit = pick(C.filter(p => inNation(p, nation) && /SW/i.test(p.group) && norm(p.name).startsWith(norm(nm))));
+                if (hit)
+                    return hit;
+            }
+            return null;
+        }
+        case 'fort': return pick(C.filter(p => /Fortif/i.test(p.group) && norm(p.name).startsWith(norm(label))));
+        case 'vehicle':
+        case 'gun': {
+            const l = norm(label);
+            return pick(C.filter(p => inNation(p, nation) && /Vehicle|Gun/i.test(p.group) && (norm(p.name).includes(l) || l.includes(norm(p.name)))));
+        }
+        default: return null;
+    }
+}
+const frontImage = (p) => p.front ?? p.images[0];
+
+// ---- scenario/force ----
+const SW = { LMG: 'LMG', MMG: 'MMG', HMG: 'HMG', '.50': '.50 cal MG', FT: 'Flamethrower', DC: 'Demo Charge', ATR: 'Anti-Tank Rifle', BAZ: 'Bazooka', PZSK: 'Panzerschreck', PIAT: 'PIAT', PF: 'Panzerfaust' };
+const FORT = { Bunker: 'Bunker', Wire: 'Wire' };
+/**
+ * Compact force notation, ';'-separated, mirroring the rulebook:
+ *   "4-6-7 x10; 8-3-8[AE] x?; LMG x3; MMG; L 9-1 8-1 8-0; Bunker x2; Mines 45; Plane x3; V:PzKpfw IIIL; G:57mm PTP obr. 43; points 117"
+ * x? = number decided by a bid/player.  L = leaders.  V: vehicle.  G: gun.
+ */
+function parseForce(src) {
+    const pieces = [];
+    let points;
+    for (const raw of src.split(';')) {
+        const t = raw.trim();
+        if (!t)
+            continue;
+        const q = /\s+x(\d+|\?)$/.exec(t);
+        const qty = q ? (q[1] === '?' ? null : +q[1]) : 1;
+        const body = q ? t.slice(0, q.index) : t;
+        let m;
+        if ((m = /^points (\d+)$/.exec(t))) {
+            points = +m[1];
+            continue;
+        }
+        if ((m = /^L ([\d\- ,]+)$/.exec(t))) {
+            for (const l of m[1].split(/[ ,]+/).filter(Boolean))
+                pieces.push({ kind: 'leader', label: l, qty: 1 });
+            continue;
+        }
+        if ((m = /^(\d)-(\d)-(\d)(?:\[(\w+)\])?$/.exec(body))) {
+            pieces.push({ kind: 'squad', label: `${m[1]}-${m[2]}-${m[3]}`, qty, tag: m[4] });
+            continue;
+        }
+        if ((m = /^Mines (\d+)$/.exec(t))) {
+            pieces.push({ kind: 'mines', label: 'Mines', qty: +m[1] });
+            continue;
+        }
+        if (body === 'Plane') {
+            pieces.push({ kind: 'plane', label: 'Plane', qty });
+            continue;
+        }
+        if (SW[body]) {
+            pieces.push({ kind: 'sw', label: SW[body], qty });
+            continue;
+        }
+        if (FORT[body]) {
+            pieces.push({ kind: 'fort', label: FORT[body], qty });
+            continue;
+        }
+        if (body.startsWith('V:')) {
+            pieces.push({ kind: 'vehicle', label: body.slice(2).trim(), qty });
+            continue;
+        }
+        if (body.startsWith('G:')) {
+            pieces.push({ kind: 'gun', label: body.slice(2).trim(), qty });
+            continue;
+        }
+        throw new Error(`Unrecognised force item: "${t}"`);
+    }
+    return { pieces, points };
+}
+const countSquads = (f) => f.pieces.filter(p => p.kind === 'squad').reduce((n, p) => n + (p.qty ?? 0), 0);
+
+// ---- scenario/unitValues ----
+/** Squad point costs, Retro Unit Values Tables (pp. 39-41). Half-squads cost half, rounded up. Assault engineers cost double. */
+const SQUAD_COST = {
+    Germany: { '8-3-8': 16, '6-5-8': 15, '4-6-8': 13, '5-4-8': 13, '4-6-7': 10, '4-4-7': 7, '4-3-6': 5, '2-2-8': 8 },
+    Italy: { '4-4-7': 10, '3-4-7': 6, '3-4-6': 5, '3-3-6': 3, '2-2-7': 6 },
+    Finland: { '8-3-8': 17, '6-4-8': 15, '5-3-8': 13, '2-2-8': 8 },
+    AxisMinor: { '4-4-7': 8, '3-4-7': 6, '3-3-6': 3, '2-2-7': 6 },
+    Japan: { '4-4-8': 16, '4-4-7': 13, '3-4-7': 10, '3-3-6': 6, '2-2-8': 10 },
+    USSR: { '6-2-8': 12, '4-5-8': 11, '4-4-7': 7, '5-2-7': 7, '4-2-6': 4, '2-2-8': 6 },
+    Britain: { '6-4-8': 14, '4-5-8': 13, '4-5-7': 10, '4-4-7': 7, '4-3-6': 5, '2-2-8': 8 },
+    USA: { '7-4-7': 14, '6-6-7': 14, '6-6-6': 11, '5-4-6': 7, '5-3-6': 6, '4-4-7': 7, '3-3-6': 4, '2-2-8': 8 },
+    USMC: { '7-6-8': 17, '6-6-8': 16, '5-5-8': 13, '4-5-8': 12, '2-2-8': 8 },
+    France: { '4-5-8': 12, '4-5-7': 8, '4-3-7': 6, '2-2-8': 7 },
+    AlliedMinor: { '4-5-8': 12, '4-5-7': 8, '4-3-7': 6, '2-2-8': 7 },
+    China: { '5-3-7': 9, '4-4-7': 8, '3-3-7': 5, '3-3-6': 3, '2-2-7': 6 },
+};
+const squadCost = (n, spec, opts = {}) => {
+    let c = SQUAD_COST[n][spec];
+    if (c === undefined)
+        throw new Error(`No cost for ${spec} (${n})`);
+    if (opts.assaultEngineer)
+        c *= 2;
+    if (opts.half)
+        c = Math.ceil(c / 2);
+    return c;
+};
+
+// ---- scenario/scenarios ----
+const Q = { k: 'letterNot', letters: ['Q'] };
+const own = { k: 'ownHalf' };
+const opt = (nation, force, elr, san, setup, extra = {}) => ({ nation, force, elr, san, setup, ...extra });
+const SCENARIOS = [
+    { id: 'R-A', name: 'Counterattack', roles: ['attacker', 'defender'],
+        boards: { count: 1, defaultBoard: 2, text: 'Agree on a board containing buildings (default board 2). Agree which half (A-P or R-GG) is the defender\'s; else random. Only full hexes in play.' },
+        length: { turns: 6, text: 'Six turns. Germans set up first, Russians move first.' }, order: 'Defender sets up first; attacker moves first.',
+        victory: 'Players secretly bid to be defender: the bid is the minimum number of buildings on the defender\'s half he must control at game end. High bid is defender (tie: random). Defender wins if he meets his bid; otherwise the attacker wins. Last to solely occupy a building controls it.',
+        bid: { plays: 'defender', winner: 'high', what: 'buildings the defender will hold' },
+        options: {
+            defender: [opt('Germany', '4-6-7 x10; LMG x3; MMG; HMG; L 9-1 8-1 8-0 8-0', 9, 4, 'In or adjacent to building hexes on own half; none in row Q.', { zone: [[own, Q, { k: 'building', adj: true }]] })],
+            attacker: [
+                opt('USSR', '4-4-7 x16; 6-2-8 x12; LMG x3; MMG x2; HMG; FT x2; DC x4; L 8-1 8-0 7-0', 8, 3, 'Anywhere on own half and/or in unoccupied buildings on the defender\'s half; none in row Q.', { zone: [[own, Q], [{ k: 'enemyHalf' }, Q, { k: 'building' }]] }),
+                opt('USA', '6-6-6 x13; 7-4-7 x8; MMG x3; HMG x2; FT; DC x2; L 9-1 8-1 8-0 7-0', 8, 3, 'As Russians.', { label: 'Americans', zone: [[own, Q], [{ k: 'enemyHalf' }, Q, { k: 'building' }]] }),
+                opt('Britain', '4-5-7 x14; 6-3-8 x8; LMG x4; MMG; HMG x2; DC x4; L 9-1 8-1 8-0 8-0', 9, 3, 'As Russians.', { label: 'British', zone: [[own, Q], [{ k: 'enemyHalf' }, Q, { k: 'building' }]] })
+            ]
+        },
+        balance: ['Defender: add a 9-2 leader.', 'Attacker: add a 9-1 leader.'] },
+    { id: 'R-B', name: 'Escape', roles: ['attacker', 'defender'],
+        boards: { count: 1, text: 'Agree on one board (else roll a die). Choose which short side is the Exit Edge; the other is the Entry Edge.' },
+        length: { turns: 9, text: 'Nine turns. Germans set up first, Russians move first.' }, order: 'Defender sets up first; attacker moves first.',
+        victory: 'Russians win if they exit the bidded number of squads (or more) off the Exit Edge by game end, or eliminate all German squads. Germans win otherwise. High bid plays the Russians.',
+        bid: { plays: 'attacker', winner: 'high', what: 'Russian squads exited' },
+        options: {
+            defender: [opt('Germany', '4-6-7 x7; 4-6-8 x2; LMG x2; MMG; L 9-1 8-1 8-0', 10, 4, 'Up to five counters anywhere on the Exit Edge half; all others within four hexes of the Exit Edge.', { zone: [[{ k: 'edge', edge: 'exit', max: 4 }], [{ k: 'edge', edge: 'exit', max: 15 }]] })],
+            attacker: [
+                opt('USSR', '4-4-7 x16; 5-2-7 x3; LMG x2; MMG; L 8-1 8-0', 7, 3, 'Within eight hexes of the Entry Edge.', { zone: [[{ k: 'edge', edge: 'entry', max: 8 }]] }),
+                opt('France', '4-5-7 x16; LMG x2; MMG; HMG; L 9-1 8-0', 7, 3, 'As Russians.', { label: 'French', zone: [[{ k: 'edge', edge: 'entry', max: 8 }]] }),
+                opt('Britain', '4-5-7 x13; LMG x2; HMG; L 8-1 8-0 8-0', 8, 3, 'As Russians.', { label: 'British', zone: [[{ k: 'edge', edge: 'entry', max: 8 }]] })
+            ]
+        },
+        balance: ['Defender: change one 8-0 leader to 8-1.', 'Attacker: extend game length to ten turns.'] },
+    { id: 'R-C', name: 'Patrols', roles: ['axis', 'allies'],
+        boards: { count: 1, defaultBoard: 4, text: 'Agree on a board (default 4). Randomly assign halves before choosing objectives.' },
+        length: { turns: 7, text: 'Seven turns. Axis sets up and moves first.' }, order: 'Axis sets up and moves first.',
+        victory: 'Each player secretly writes one of four Objectives; achieving yours wins; if both or neither achieve theirs, draw. (1) Own half free of enemy squads and at least one own squad in the enemy half. (2) Eliminate at least twice as many enemy squads as you lose. (3) Exit one or more squads off the far edge of the enemy half. (4) Have twice as many squads in the enemy half as the enemy has in yours.',
+        options: {
+            axis: [opt('Germany', '4-6-7 x8; LMG; L 9-2 8-1', 10, 3, 'Own half, not in rows P, Q, R.', { zone: [[own, { k: 'letterNot', letters: ['P', 'Q', 'R'] }]] }),
+                opt('Italy', '3-4-7 x14; LMG x3; L 8-1 7-0', 6, 3, 'As Germans.', { label: 'Italians', zone: [[own, { k: 'letterNot', letters: ['P', 'Q', 'R'] }]] }),
+                opt('Finland', '6-4-8 x6; LMG; L 9-0 8-0', 9, 3, 'As Germans.', { label: 'Finns', zone: [[own, { k: 'letterNot', letters: ['P', 'Q', 'R'] }]] })],
+            allies: [opt('France', '4-5-7 x10; LMG x2; L 8-1 8-0', 7, 3, 'Own half, not in rows P, Q, R.', { zone: [[own, { k: 'letterNot', letters: ['P', 'Q', 'R'] }]] }),
+                opt('USA', '6-6-6 x7; MMG; L 8-0 7-0', 8, 3, 'As French.', { label: 'Americans', zone: [[own, { k: 'letterNot', letters: ['P', 'Q', 'R'] }]] }),
+                opt('Britain', '4-5-7 x8; LMG; L 9-1 8-0', 9, 3, 'As French.', { label: 'British', zone: [[own, { k: 'letterNot', letters: ['P', 'Q', 'R'] }]] }),
+                opt('USSR', '4-4-7 x12; LMG x2; L 8-0 7-0', 8, 3, 'As French.', { label: 'Russians', zone: [[own, { k: 'letterNot', letters: ['P', 'Q', 'R'] }]] })]
+        },
+        balance: ['A player with Objective 3 may extend the game two turns (announce on any turn).'],
+        variations: ['Use an all-desert board (no Finns).', 'Use Conscript/Green squads: double the squads and add two leaders (8-0, 7-0).'] },
+    { id: 'R-D', name: 'Jungle Advance', roles: ['attacker', 'defender'],
+        boards: { count: 1, text: 'Any board with predominately jungle terrain.' },
+        length: { text: 'Six turns, then roll: end of T6: 1 ends; T7: 1-2 ends; T8+: 1-3 ends.' }, order: 'Japanese set up and move first.',
+        victory: 'Japanese win by eliminating over half the enemy squads, or if no enemy squad is within seven hexes of row Q at game end. British win otherwise. Bid the number of Japanese 1st line squads (4-4-7); low bid plays the Japanese. Defender chooses his half.',
+        bid: { plays: 'attacker', winner: 'low', what: 'Japanese 4-4-7 squads' },
+        options: {
+            defender: [opt('Britain', '4-5-8 x3; 4-4-7 x6; 4-3-6 x4; LMG x3; L 9-1 8-1 8-0; Bunker x2', 8, 5, 'Within seven hexes of row Q on own side.', { zone: [[own, { k: 'letterNear', letter: 'Q', max: 7 }]] }),
+                opt('USA', '4-4-7 x4; 3-3-6 x17; MMG x2; L 8-1 8-0 7-0; Bunker x2', 7, 5, 'As British.', { label: 'US Army', zone: [[own, { k: 'letterNear', letter: 'Q', max: 7 }]] }),
+                opt('USMC', '6-6-8 x2; 5-5-8 x6; MMG; L 8-1 8-1 8-0', 9, 5, 'As British.', { label: 'US Marines', zone: [[own, { k: 'letterNear', letter: 'Q', max: 7 }]] }),
+                opt('China', '3-3-7 x8; 3-3-6 x20; LMG x3; L 9-1 8-1 8-0; Bunker x2', 6, 5, 'As British.', { label: 'Chinese', zone: [[own, { k: 'letterNear', letter: 'Q', max: 7 }]] })],
+            attacker: [opt('Japan', '4-4-7 x?; LMG x4; L 10-1 9-1 9-0 8-0', 10, 3, 'Own side, not closer than two hexes to row Q.', { zone: [[own, { k: 'letterFar', letter: 'Q', min: 2 }]] })]
+        },
+        balance: ['Defender: add two more Bunkers.', 'Attacker: the end-of-turn-six roll is assumed to be a 6 (play continues into turn seven).'] },
+    { id: 'R-E', name: 'Armor Advance', roles: ['attacker', 'defender'],
+        boards: { count: 1, text: 'A board with buildings. Agree the defender\'s half; else the half with most buildings.' },
+        length: { turns: 7, text: 'Seven turns.' }, order: 'Defender sets up first; attacker moves first.',
+        victory: 'Defender secretly writes one building hex on his half in rows H-P (or R-Z). Defender wins if it is occupied by a friendly SMC/MMC at game end; otherwise the attacker wins. Low bid (attacking "?" squads) plays the attacker.',
+        bid: { plays: 'attacker', winner: 'low', what: 'attacking assault-engineer squads' },
+        options: {
+            defender: [opt('USA', '6-6-7 x3; 6-6-6 x9; L 9-1 8-1 8-0; MMG; HMG; BAZ x2; G:M1 40mm AA Gun; Bunker; Wire x5', 8, 5, 'Own half, outside row Q.', { zone: [[own, Q]] }),
+                opt('Britain', '6-4-8 x3; 4-5-7 x10; L 9-1 8-1 8-0; LMG x2; MMG; HMG; PIAT x2; G:QQF 17-pounder', 9, 5, 'Own half, outside row Q.', { label: 'British', zone: [[own, Q]] }),
+                opt('France', '4-5-8 x3; 4-5-7 x13; L 9-1 8-0 7-0; LMG x2; MMG; HMG; G:Canon de 75 mle 1897', 8, 5, 'Own half, outside row Q.', { label: 'French', zone: [[own, Q]] }),
+                opt('USSR', '6-2-8 x3; 4-4-7 x15; L 8-1 8-0 7-0; LMG x2; MMG; ATR x2; G:57mm PTP obr. 43', 8, 5, 'Own half, outside row Q.', { label: 'Russians', zone: [[own, Q]] })],
+            attacker: [opt('Germany', '8-3-8[AE] x?; 6-5-8 x3; L 9-1 8-1 8-0; LMG x2; MMG; FT x2; DC x4; V:PzKpfw IIIL', 9, 3, 'Own half, not within four rows of row Q.', { zone: [[own, { k: 'letterFar', letter: 'Q', min: 5 }]] }),
+                opt('Italy', '4-4-7 x?; 3-4-7 x7; L 9-1 8-0 8-0; LMG x3; MMG; V:Semovente M42 da 75/18 x2', 7, 3, 'As Germans.', { label: 'Italians', zone: [[own, { k: 'letterFar', letter: 'Q', min: 5 }]] }),
+                opt('Japan', '4-4-8[AE] x?; 4-4-7 x5; L 10-1 9-0 8-0; LMG x3; MMG; FT x2; DC x4; V:Type 94 Light Armored Vehicle x3', 10, 3, 'As Germans.', { label: 'Japanese', zone: [[own, { k: 'letterFar', letter: 'Q', min: 5 }]] })]
+        },
+        balance: ['Attacker: defender must reveal his chosen building hex at the start of turn 3.', 'Defender: add a .50 cal MG.'] },
+    { id: 'R-F', name: 'Desert Swirl', roles: ['attacker', 'defender'],
+        boards: { count: 1, text: 'A predominantly desert board (else any board, all hexes desert).' },
+        length: { text: 'Variable: players bid the number of turns they would play as attacker.' }, order: 'Defender sets up first, anywhere; attacker enters from one edge of his choice and moves first.',
+        victory: 'Attacker wins by (1) eliminating all defending squads, or (2) exiting 8+ squads/vehicles off the edge opposite entry (edges C and F count double) AND having fewer squads eliminated than the defender. Defender wins otherwise. Low bid (turns) plays the attacker.',
+        bid: { plays: 'attacker', winner: 'low', what: 'game turns' },
+        options: {
+            defender: [opt('Italy', '3-4-7 x9; LMG x2; L 8-0 7-0; G:Cannone da 47/32; V:Lancia 1ZM armored car; Wire x5', 6, 3, 'Anywhere on the board.'),
+                opt('Germany', '4-6-7 x6; LMG x3; MMG; L 9-1 8-1 8-0; G:3.7cm PaK 35/36; V:PSW 222 armored car; Wire x4', 9, 3, 'Anywhere on the board.', { label: 'Germans' })],
+            attacker: [opt('Britain', '4-5-7 x10; LMG x3; L 8-1 8-1 8-0; V:Stuart I; V:Crusader I; V:Marmon-Herrington II ME armored car x2', 9, 2, 'Enters from any one board edge (A-F) on turn 1.', { offboard: true })]
+        },
+        balance: ['Defender: attacker must enter on edge C or F.', 'Attacker: sides A, F, E are opposite C; B, C, D are opposite F.'] },
+    { id: 'R-G', name: 'Last Stand', roles: ['attacker', 'defender'],
+        boards: { count: 3, text: 'Any three boards, aligned long side to long side (else coin flip: winner picks boards, other aligns).' },
+        length: { text: 'Variable: bid on number of turns.' }, order: 'Defender sets up first; attacker moves first.',
+        victory: 'If at the end of the bidded turns the defender has at least six squads left, he wins. Unbroken squad in a Bunker = 3 squads; broken in Bunker = 1.5; unbroken elsewhere = 1; broken elsewhere = 0.5. SMC and crews do not count. Low bid plays the attacker.',
+        bid: { plays: 'attacker', winner: 'low', what: 'game turns' },
+        options: {
+            defender: [opt('Japan', '4-4-8 x9; 4-4-7 x7; 3-4-7 x5; L 10-1 9-1 9-1 8-0; LMG x3; MMG; Bunker x3', 10, 6, 'Anywhere on the middle board.', { zone: [[{ k: 'board', which: 'middle' }]] }),
+                opt('Italy', '4-4-7 x8; 3-4-7 x16; 3-4-6 x8; L 9-1 9-1 9-0 8-0; LMG x6; MMG x2; Bunker x3', 6, 3, 'Anywhere on the middle board.', { label: 'Italians', zone: [[{ k: 'board', which: 'middle' }]] }),
+                opt('Germany', '4-6-8 x10; 4-6-7 x12; 4-4-7 x5; L 10-2 9-2 9-1 9-0 8-1 8-0; LMG x2; MMG x2; Bunker x3', 9, 4, 'Anywhere on the middle board.', { label: 'Germans', zone: [[{ k: 'board', which: 'middle' }]] })],
+            attacker: [opt('USMC', '7-6-8 x9; 6-6-8 x12; 5-5-8 x17; L 10-1 9-2 9-2 9-1 9-0 8-1 8-1 8-0; MMG x4; FT x5; DC x3', 8, 2, 'On either/both outside boards within five hexes of the far (outer) edge; no more than 2/3 of squads on one board.', { zone: [[{ k: 'board', which: 0 }, { k: 'edge', edge: 'outer', board: 0, max: 5 }], [{ k: 'board', which: 2 }, { k: 'edge', edge: 'outer', board: 2, max: 5 }]] }),
+                opt('Britain', '6-4-8 x8; 4-5-8 x22; 4-5-7 x15; L 9-2 9-2 9-1 9-1 9-1 9-0 8-1 8-0; LMG x8; DC x5', 9, 2, 'As Marines.', { label: 'British', zone: [[{ k: 'board', which: 0 }, { k: 'edge', edge: 'outer', board: 0, max: 5 }], [{ k: 'board', which: 2 }, { k: 'edge', edge: 'outer', board: 2, max: 5 }]] })]
+        },
+        balance: ['Defender: add one Bunker and two MMG.'] },
+    { id: 'R-H', name: 'Urban Assault', roles: ['attacker', 'defender'],
+        boards: { count: 2, text: 'Two urban boards with many buildings, aligned long sides together (default: printed numbers to the north).' },
+        length: { turns: 12, text: 'Twelve turns.' }, order: 'Defender sets up first; attacker moves first.',
+        victory: 'Players bid how many building hexes, as attacker, they can control at game end. High bid plays the attacker; attacker wins if he controls the bid number or more. Last to solely occupy a building controls it.',
+        bid: { plays: 'attacker', winner: 'high', what: 'building hexes controlled' },
+        options: {
+            defender: [opt('USSR', '5-2-7 x4; 4-5-8 x5; 4-4-7 x16; L 9-1 9-0 8-1 8-0; LMG x4', 8, 5, 'Anywhere on the defender\'s board, and/or on the other board within five hexes of the boards\' joining edge.', { zone: [[{ k: 'board', which: 'own' }], [{ k: 'board', which: 'enemy' }, { k: 'edge', edge: 'seam', board: 'enemy', max: 5 }]] }),
+                opt('France', '4-5-8 x3; 4-5-7 x14; 4-3-7 x6; L 9-1 8-1 8-0 7-0; LMG x2; MMG', 8, 5, 'As Russians.', { label: 'French', zone: [[{ k: 'board', which: 'own' }], [{ k: 'board', which: 'enemy' }, { k: 'edge', edge: 'seam', board: 'enemy', max: 5 }]] }),
+                opt('AlliedMinor', '4-5-7 x11; 4-3-7 x13; L 8-1 8-0 8-0 7-0; LMG x2; MMG', 7, 3, 'As Russians.', { label: 'Allied Minor', zone: [[{ k: 'board', which: 'own' }], [{ k: 'board', which: 'enemy' }, { k: 'edge', edge: 'seam', board: 'enemy', max: 5 }]] })],
+            attacker: [opt('Germany', '8-3-8 x6; 6-5-8 x5; 4-6-8 x12; L 10-1 9-2 9-1 9-0 8-1 8-0; LMG x5; FT x2', 9, 4, 'Own board, within three hexes of its outer edge.', { zone: [[{ k: 'board', which: 'own' }, { k: 'edge', edge: 'outer', board: 'own', max: 3 }]] })]
+        },
+        balance: ['Defender: sets up second.'] },
+    { id: 'R-I', name: 'Overwhelm and Devastate', roles: ['attacker', 'defender'],
+        boards: { count: 2, text: 'Two boards with several building hexes each, long sides together. Decide which is the defender\'s.' },
+        length: { text: 'Variable: bid on number of turns.' }, order: 'Defender sets up first; attacker moves first.',
+        victory: 'Attacker must occupy (or be last to occupy) over half the building hexes on the defender\'s board at game end; hexes with Fire markers do not count. Low bid (turns) plays the attacker.',
+        bid: { plays: 'attacker', winner: 'low', what: 'game turns' },
+        options: {
+            defender: [opt('USSR', '6-2-8 x5; 4-4-7 x7; 5-2-7 x6; L 9-1 8-1 7-0 7-0; LMG x2; MMG; Mines 45', 9, 5, 'Anywhere on the defender\'s board.', { zone: [[{ k: 'board', which: 'own' }]] })],
+            attacker: [opt('Germany', '8-3-8[AE] x9; 4-6-7 x7; L 9-1 8-1 8-1 8-0 7-0; LMG x2; MMG x2; FT x2; DC x3', 10, 2, 'Attacker\'s board, at least five hexes from the defender\'s board.', { zone: [[{ k: 'board', which: 'own' }, { k: 'edge', edge: 'seam', board: 'own', min: 6 }]] }),
+                opt('Finland', '8-3-8 x13; 6-4-8 x10; L 10-0 9-1 9-1 8-0 8-0 8-0; LMG x3; MMG x2', 10, 5, 'As Germans.', { label: 'Finns', zone: [[{ k: 'board', which: 'own' }, { k: 'edge', edge: 'seam', board: 'own', min: 6 }]] }),
+                opt('AxisMinor', '4-4-7 x23; 3-4-7 x14; 3-3-6 x9; L 9-1 8-1 8-1 8-0 8-0 7-0 7-0; LMG x3; MMG x3', 6, 2, 'As Germans.', { label: 'Axis Minor', zone: [[{ k: 'board', which: 'own' }, { k: 'edge', edge: 'seam', board: 'own', min: 6 }]] })]
+        },
+        balance: ['Defender: may place two Fire markers during set up in non-building fire-susceptible hexes.', 'Attacker: a building with a Fire marker created by an FT attack counts as controlled by the attacker.'] },
+    { id: 'R-J', name: 'Strike from the Sky', roles: ['attacker', 'defender'],
+        boards: { count: 3, text: 'Any three boards with buildings, long sides together.' },
+        length: { turns: 7, text: 'Seven turns.' }, order: 'Defender sets up first; attacker moves first.',
+        victory: 'Attacker designates eight building hexes (2+ per map, 4+ hexes apart). Defender secretly picks four as victory hexes. Attacker secretly picks three drop hexes. If the attacker holds all four victory hexes he wins; three = draw; fewer = defender wins.',
+        bid: { plays: 'attacker', winner: 'high', what: 'victory hexes (max 8)' },
+        options: {
+            defender: [opt('Germany', '4-4-7 x12; 4-3-6 x5; L 8-1 8-0 7-0; LMG x2', 8, 5, 'Anywhere on any board.'),
+                opt('Britain', '4-5-7 x4; 4-4-7 x11; L 8-1 8-0 8-0 7-0; LMG x3', 8, 5, 'Anywhere on any board.', { label: 'British' })],
+            attacker: [opt('USA', '7-4-7 x14; L 9-1 8-1 8-1 8-0 7-0; Plane x3', 9, 2, 'All attackers paratroop-drop (see Paratroop Drops rule).', { offboard: true }),
+                opt('Britain', '6-4-8 x14; L 9-1 8-1 8-1 8-0 8-0; LMG x2; Plane x3', 10, 2, 'Paratroop drop.', { label: 'British', offboard: true }),
+                opt('Germany', '8-3-8 x13; L 9-1 9-1 8-1 8-0 8-0; LMG x4; Plane x4', 10, 2, 'Paratroop drop.', { label: 'Germans', offboard: true })]
+        },
+        balance: ['Play-balance bid replaces the victory-hex count: if the attacker holds the bid number of victory hexes or more he wins.'] },
+    { id: 'R-K', name: 'Wilderness Clash', roles: ['axis', 'allies'],
+        boards: { count: 2, text: 'One player chooses two boards (buildings ignored) joined on long sides; the opponent picks which is his.' },
+        length: { text: 'From end of turn 4: roll a die, 1 = game over (-1 drm from turn 6).' }, order: 'Coin flip for first move. Both sides set up simultaneously and secretly.',
+        victory: 'Each side scores VP for each unbroken squad of his at least four hexes beyond the boundary line on the enemy board, and loses VP for each eliminated squad (VP = squad cost). Most VP wins.',
+        options: {
+            axis: [opt('Japan', 'points 117; L 10-1 9-0 8-0; LMG x2; MMG', 9, 5, 'Own board, not within four hexes of the boundary line.', { zone: [[{ k: 'board', which: 'own' }, { k: 'edge', edge: 'seam', board: 'own', min: 5 }]] }),
+                opt('Italy', 'points 126; L 8-0 7-0; LMG x3', 7, 3, 'As Japanese.', { label: 'Italians', zone: [[{ k: 'board', which: 'own' }, { k: 'edge', edge: 'seam', board: 'own', min: 5 }]] })],
+            allies: [opt('China', 'points 135; L 8-0 7-0; LMG; MMG', 6, 4, 'Own board, not within four hexes of the boundary line.', { label: 'Chinese Nationalists', zone: [[{ k: 'board', which: 'own' }, { k: 'edge', edge: 'seam', board: 'own', min: 5 }]] }),
+                opt('USA', 'points 114; L 8-1 8-1 7-0; MMG x2', 7, 4, 'As Chinese.', { label: 'Americans', zone: [[{ k: 'board', which: 'own' }, { k: 'edge', edge: 'seam', board: 'own', min: 5 }]] }),
+                opt('Britain', 'points 116; L 9-1 8-0 8-0; LMG x3', 8, 5, 'As Chinese.', { label: 'British', zone: [[{ k: 'board', which: 'own' }, { k: 'edge', edge: 'seam', board: 'own', min: 5 }]] })]
+        },
+        balance: [], variations: ['Squads exited off the far end of the enemy map score double VP.'] },
+    { id: 'R-L', name: 'Winter War', roles: ['axis', 'allies'],
+        boards: { count: 2, text: 'Two boards, many woods, few buildings, long sides together.' },
+        length: { turns: 8, text: 'Eight turns.' }, order: 'Coin toss: winner sets up first (choosing his board) and moves first.',
+        victory: '2 VP per enemy squad eliminated (1 per half-squad, 0 leaders); 1 VP per friendly squad ending three or more full hexes onto the enemy board. Most VP wins; tie goes to the side that moved first.',
+        options: {
+            axis: [opt('Finland', '6-4-8 x15; LMG x3; L 9-2 8-1', 10, 3, 'Own board, within four hexes of its outer long edge.', { zone: [[{ k: 'board', which: 'own' }, { k: 'edge', edge: 'outer', board: 'own', max: 4 }]] }),
+                opt('Germany', '4-6-7 x20; LMG x3; L 9-2 8-1 8-0 7-0', 10, 3, 'As Finns.', { label: 'Germans', zone: [[{ k: 'board', which: 'own' }, { k: 'edge', edge: 'outer', board: 'own', max: 4 }]] })],
+            allies: [opt('USSR', '4-5-8 x19; LMG x3; L 8-1 8-0', 7, 4, 'As Finns.', { label: 'Russians (4-5-8 x19)', zone: [[{ k: 'board', which: 'own' }, { k: 'edge', edge: 'outer', board: 'own', max: 4 }]] }),
+                opt('USSR', '4-4-7 x26; LMG x3; L 8-1 8-0', 7, 4, 'As Finns.', { label: 'Russians (4-4-7 x26)', zone: [[{ k: 'board', which: 'own' }, { k: 'edge', edge: 'outer', board: 'own', max: 4 }]] })]
+        },
+        weather: 'Optional Snow rules, or roll before turn 1: 1-4 Snow, 5-6 none.',
+        balance: ['Optional: on the second player\'s movement phase of the last turn, all movement allowances are halved.'], variations: ['The side moving first gets 3 VP per squad exiting the far edge of the enemy board.'] },
+    { id: 'R-M', name: 'Escalating Assault', roles: ['attacker', 'defender'],
+        boards: { count: 2, text: 'One player picks two boards with buildings; the other decides arrangement and which board is his.' },
+        length: { turns: 6, text: 'Six turns.' }, order: 'Defender sets up first; attacker moves first.',
+        victory: 'Defender secretly writes Victory Conditions A or B (revealed at start of turn 5). A: attacker exits 3+ squads off the long side of the defender\'s board. B: attacker holds every building on the defender\'s board, OR eliminates at least twice as many defending squads as he loses.',
+        options: {
+            defender: [opt('Britain', 'points 198; L 9-1 8-1 8-0 0-0; LMG x5', 9, 5, 'Any full hexes on his board.', { zone: [[{ k: 'board', which: 'own' }]] }),
+                opt('USMC', 'points 191; L 9-2 9-1 8-1 8-0; MMG x2', 10, 3, 'As British.', { label: 'US Marines', zone: [[{ k: 'board', which: 'own' }]] })],
+            attacker: [opt('Italy', 'points 212; L 9-1 8-1 7-0 7-0; LMG x6; MMG x2', 7, 3, 'His board, within three hexes of the outer long edge.', { zone: [[{ k: 'board', which: 'own' }, { k: 'edge', edge: 'outer', board: 'own', max: 3 }]] }),
+                opt('Japan', 'points 217; L 10-1 9-0 9-0 8-0; LMG x4; MMG', 10, 2, 'As Italians.', { label: 'Japanese', zone: [[{ k: 'board', which: 'own' }, { k: 'edge', edge: 'outer', board: 'own', max: 3 }]] })]
+        },
+        balance: [], variations: ['Bid for the number of building hexes for VC B; high bid is attacker.', 'Bid on squad points; low bid is attacker.', 'Defender reveals his victory conditions after the game.'] },
+    { id: 'R-N', name: 'Blitzkrieg \'40', roles: ['attacker', 'defender'],
+        boards: { count: 3, text: 'Any three boards with buildings, long sides together.' },
+        length: { turns: 9, text: 'Nine turns.' }, order: 'Defender sets up first (middle board plus one side board of his choice); attacker moves first.',
+        victory: 'Both choose Victory Condition A (most building hexes on the middle board) or B (most on the defender\'s second board). If they agree, it applies; otherwise C (middle + second board combined). Ties: A and B go to the defender; C is a draw.',
+        options: {
+            defender: [opt('France', '4-5-7 x14; 4-3-7 x7; L 9-1 8-0 7-0; LMG x2; MMG x2', 8, 4, 'Middle board and the side board of his choice.', { zone: [[{ k: 'board', which: 'middle' }], [{ k: 'board', which: 'sideOwn' }]] }),
+                opt('Britain', '4-5-7 x12; 4-4-7 x7; L 8-1 8-0 8-0 7-0; LMG x3', 9, 3, 'As French.', { label: 'British', zone: [[{ k: 'board', which: 'middle' }], [{ k: 'board', which: 'sideOwn' }]] }),
+                opt('AlliedMinor', '4-5-7 x12; 4-3-7 x9; L 8-1 8-0 7-0; LMG x2; MMG', 7, 2, 'As French.', { label: 'Allied Minor', zone: [[{ k: 'board', which: 'middle' }], [{ k: 'board', which: 'sideOwn' }]] })],
+            attacker: [opt('Germany', '4-6-7 x15; 4-4-7 x4; L 9-2 9-1 8-1 7-0; LMG x5', 9, 2, 'The one board not chosen by the defender.', { zone: [[{ k: 'board', which: 'sideEnemy' }]] })]
+        },
+        balance: ['Defender: most numerous defending units are elite (4-5-8), not 1st line.', 'Attacker: most numerous attacking units are elite (4-6-8), not 1st line.'], variations: ['If the defender eliminates more attacking squads than he loses, his victory level goes up one.', 'Game lasts ten turns.'] },
+    { id: 'R-O', name: 'Urban Struggle', roles: ['axis', 'allies'],
+        boards: { count: 1, text: 'One player chooses a board with several buildings.' },
+        length: { text: 'From end of turn 5: roll a die, 1-2 = over (+1 drm T5-6; none T7-8; -1 from T9).' }, order: 'Both set up simultaneously on own half; coin flip for first move.',
+        victory: '2 VP per building hex occupied (or last occupied) by a side; 5 VP per squad exited off the far short edge of the enemy side. Most VP wins. Players secretly bid VP for choice of map half; the winner gives the bid amount to the opponent.',
+        options: {
+            axis: [opt('Germany', 'points 157; L 9-1 8-1 8-0 8-0 7-0; LMG x5; MMG', 9, 2, 'Own half, not within four hexes of the fold line.', { zone: [[own, { k: 'letterFar', letter: 'Q', min: 5 }]] }),
+                opt('Italy', 'points 165; L 9-1 8-0 7-0; LMG x6', 7, 3, 'As Germans.', { label: 'Italians', zone: [[own, { k: 'letterFar', letter: 'Q', min: 5 }]] }),
+                opt('AxisMinor', 'points 178; L 8-1 8-0 8-0 7-0; LMG x2; MMG x2', 6, 3, 'As Germans.', { label: 'Axis minors', zone: [[own, { k: 'letterFar', letter: 'Q', min: 5 }]] })],
+            allies: [opt('USSR', 'points 169; L 8-1 8-0 7-0; LMG x2; MMG x3', 8, 5, 'Own half, not within four hexes of the fold line.', { label: 'Russians', zone: [[own, { k: 'letterFar', letter: 'Q', min: 5 }]] }),
+                opt('USA', 'points 159; L 9-1 8-1 8-0 7-0; MMG x4', 7, 4, 'As Russians.', { label: 'Americans', zone: [[own, { k: 'letterFar', letter: 'Q', min: 5 }]] })]
+        },
+        balance: [], variations: ['VP only for occupying building hexes.', 'End-of-game rolls start on turn 8.', 'Double infantry points, leaders and MGs; fixed 12 turns.', 'Triple them and add a second map with buildings.'] },
+];
+const scenarioById = (id) => SCENARIOS.find(s => s.id === id);
+
+// ---- scenario/validate ----
+
+
+const ZONE_KINDS = new Set(['ownHalf', 'enemyHalf', 'letterNot', 'letterNear', 'letterFar', 'building', 'board', 'edge']);
+/** Checks a scenario definition (e.g. loaded from a .json file). Returns human-readable problems; empty = OK. */
+function validateScenario(x) {
+    const e = [];
+    if (!x || typeof x !== 'object')
+        return ['not an object'];
+    if (typeof x.id !== 'string' || !x.id)
+        e.push('id is required');
+    if (typeof x.name !== 'string' || !x.name)
+        e.push('name is required');
+    if (!Array.isArray(x.roles) || x.roles.length !== 2 || x.roles.some((r) => typeof r !== 'string')) {
+        e.push('roles must be two names, e.g. ["attacker","defender"]');
+        return e;
+    }
+    if (!x.boards || ![1, 2, 3].includes(x.boards.count))
+        e.push('boards.count must be 1, 2 or 3');
+    for (const k of ['length', 'victory', 'order'])
+        if (x[k] === undefined)
+            e.push(`${k} is required (text is fine)`);
+    if (!Array.isArray(x.balance))
+        e.push('balance must be a list (can be empty)');
+    for (const r of x.roles) {
+        const opts = x.options?.[r];
+        if (!Array.isArray(opts) || !opts.length) {
+            e.push(`options.${r} needs at least one force`);
+            continue;
+        }
+        opts.forEach((o, i) => {
+            const w = `options.${r}[${i}]`;
+            if (!(o.nation in SQUAD_COST))
+                e.push(`${w}.nation "${o.nation}" unknown (use ${Object.keys(SQUAD_COST).join(', ')})`);
+            if (typeof o.elr !== 'number' || typeof o.san !== 'number')
+                e.push(`${w} needs numeric elr and san`);
+            if (typeof o.setup !== 'string')
+                e.push(`${w}.setup text is required`);
+            try {
+                parseForce(String(o.force));
+            }
+            catch (err) {
+                e.push(`${w}.force: ${err.message}`);
+            }
+            for (const alt of o.zone ?? [])
+                for (const rule of alt)
+                    if (!ZONE_KINDS.has(rule?.k))
+                        e.push(`${w}.zone has unknown rule "${rule?.k}"`);
+        });
+    }
+    return e;
+}
+
+// ---- scenario/layout ----
+
+const QCOL = 16, LAST = 32;
+const other = (r, roles) => roles[0] === r ? roles[1] : roles[0];
+const isFullHex = (b, h) => {
+    const H = (b.rowPitch ?? 64.5) * 10, y = h.cy - (h.boardIdx ?? 0) * H;
+    return h.col >= 1 && h.col <= LAST - 1 && y > 2 && y < H - 2;
+};
+const rowFromTop = (b, h) => {
+    const rp = b.rowPitch ?? 64.5, y = h.cy - (h.boardIdx ?? 0) * rp * 10;
+    return Math.min(10, Math.max(1, Math.ceil((y - 1) / rp)));
+};
+const isBuilding = (h) => h.terrainClass === 'woodenBuilding' || h.terrainClass === 'stoneBuilding';
+function resolveBoard(w, c) {
+    const { layout: l, role, scenario } = c, foe = other(role, scenario.roles);
+    if (typeof w === 'number')
+        return w;
+    if (w === 'own')
+        return l.ownBoard[role];
+    if (w === 'enemy')
+        return l.ownBoard[foe];
+    if (w === 'middle')
+        return 1;
+    if (w === 'sideOwn')
+        return role === 'defender' ? l.sideOwn : (l.sideOwn === undefined ? undefined : (l.sideOwn === 0 ? 2 : 0));
+    if (w === 'sideEnemy')
+        return role === 'attacker' ? (l.sideOwn === undefined ? undefined : (l.sideOwn === 0 ? 2 : 0)) : l.sideOwn;
+}
+function check(rule, h, c) {
+    const { map, layout: l, role, scenario } = c, foe = other(role, scenario.roles);
+    switch (rule.k) {
+        case 'ownHalf':
+        case 'enemyHalf': {
+            const mine = rule.k === 'ownHalf' ? l.ownHalf[role] : l.ownHalf[foe];
+            if (!mine)
+                return 'choose which half of the board each side owns first';
+            return (mine === 'left' ? h.col < QCOL : h.col > QCOL) ? null : (rule.k === 'ownHalf' ? 'must be on your own half (not row Q)' : 'must be on the enemy half');
+        }
+        case 'letterNot': return rule.letters.some(x => h.col === x.charCodeAt(0) - 65) ? `not allowed in row ${rule.letters.join('/')}` : null;
+        case 'letterNear': return Math.abs(h.col - (rule.letter.charCodeAt(0) - 65)) <= rule.max ? null : `must be within ${rule.max} hexes of row ${rule.letter}`;
+        case 'letterFar': return Math.abs(h.col - (rule.letter.charCodeAt(0) - 65)) >= rule.min ? null : `must be at least ${rule.min} hexes from row ${rule.letter}`;
+        case 'building': {
+            if (isBuilding(h))
+                return null;
+            if (rule.adj && map.hexes.some(n => n !== h && isBuilding(n) && hexRange(map, h, n) === 1))
+                return null;
+            return rule.adj ? 'must be in or adjacent to a building hex' : 'must be in a building hex';
+        }
+        case 'board': {
+            const idx = resolveBoard(rule.which, c);
+            if (idx === undefined)
+                return 'choose the board arrangement first';
+            return h.boardIdx === idx ? null : 'wrong board for this side';
+        }
+        case 'edge': {
+            let d;
+            const n = l.boardCount;
+            if (rule.edge === 'exit' || rule.edge === 'entry') {
+                const ex = l.exitEdge;
+                if (!ex)
+                    return 'choose the Exit Edge first';
+                const left = (rule.edge === 'exit') === (ex === 'left');
+                d = left ? h.col : LAST - h.col;
+            }
+            else {
+                const bi = typeof rule.board === 'number' ? rule.board : rule.board ? resolveBoard(rule.board, c) : h.boardIdx;
+                if (bi === undefined)
+                    return 'choose the board arrangement first';
+                if (h.boardIdx !== bi)
+                    return 'wrong board for this side';
+                const top = rowFromTop(map, h), bottom = 11 - top;
+                const seamIsBottom = bi < n / 2 - 0.5 || (n === 2 && bi === 0);
+                d = rule.edge === 'seam' ? (seamIsBottom ? bottom : top) : (bi === 0 ? top : bottom);
+            }
+            if (rule.max !== undefined && d > rule.max)
+                return `must be within ${rule.max} hexes of that edge`;
+            if (rule.min !== undefined && d < rule.min)
+                return `must be at least ${rule.min - 1} hexes from that edge`;
+            return null;
+        }
+    }
+}
+/** null = allowed; otherwise a short reason. Zones are an OR of alternatives, each an AND of rules. */
+function placementProblem(c, h, opt) {
+    if (!isFullHex(c.map, h))
+        return 'only full hexes are in play';
+    if (opt.offboard)
+        return 'this force does not set up on the map (it enters or drops during play)';
+    const zone = opt.zone;
+    if (!zone)
+        return null;
+    let first = null;
+    for (const alt of zone) {
+        let bad = null;
+        for (const r of alt) {
+            bad = check(r, h, c);
+            if (bad)
+                break;
+        }
+        if (!bad)
+            return null;
+        first ??= bad;
+    }
+    return first;
+}
+
+// ---- web/main ----
+
+
+
+
+
+
+
+
+
+
+
+const loaded = new Map();
+const $ = (id) => document.getElementById(id);
+const canvas = $('board'), ctx = canvas.getContext('2d');
+const info = $('info'), side = $('side');
+const esc = (s) => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+// ---- state ----
+const custom = [];
+const allScn = () => [...SCENARIOS, ...custom];
+let scn = null;
+let choice = {};
+let slots = []; // chosen board ids, top to bottom
+let ui = { half: 'left', ownBoard: 1, exit: 'left', sideOwn: 0 };
+let varCounts = {};
+let map = null, image = null;
+let pieces = [], nextId = 1, armed = null, setupRole = 'defender';
+let valid = null, ignoreZones = false, mode = 'setup', showGrid = true;
+let picks = [], hover = null, bidText = '', note = '';
+const key = (h) => `${h.boardIdx ?? 0}:${h.name}`;
+const COLORS = { Germany: '#7a7f87', USSR: '#a8452f', USA: '#5f8a3a', USMC: '#3f7a5c', Britain: '#b8a24a', France: '#4a72ad', Italy: '#8a9a5b', Japan: '#d1ad2b', Finland: '#9fb4c7', AxisMinor: '#8d7b68', AlliedMinor: '#5f8fa3', China: '#b07a52' };
+const dark = (c) => { const n = parseInt(c.slice(1), 16); return ((n >> 16) * 0.3 + ((n >> 8) & 255) * 0.59 + (n & 255) * 0.11) < 140; };
+// ---- counter art (from the player's own VASSAL modules) ----
+const catalog = { counters: [] };
+const artFiles = new Map();
+const art = new Map();
+const matchCache = new Map();
+let modulesLoaded = [];
+function artName(p) {
+    const k = `${p.nation}|${p.kind}|${p.label}`;
+    if (matchCache.has(k))
+        return matchCache.get(k);
+    const m = matchCounter(catalog, p.nation, p.kind, p.label), f = m ? frontImage(m) ?? null : null;
+    matchCache.set(k, f);
+    return f;
+}
+async function ingestModule(z, name) {
+    const files = new Set();
+    for (const [k, e] of z)
+        if (k.startsWith('images/')) {
+            const f = k.slice(7);
+            files.add(f);
+            artFiles.set(f, e);
+        }
+    const xml = new TextDecoder().decode(await z.get('buildFile.xml').read());
+    const found = parsePieceSlots(xml, files);
+    catalog.counters.push(...found);
+    matchCache.clear();
+    modulesLoaded.push(`${name} (${found.length} counters)`);
+}
+async function refreshArt() {
+    const need = new Set();
+    let hit = 0;
+    for (const p of pieces) {
+        const f = artName(p);
+        if (f) {
+            hit++;
+            if (!art.has(f) && artFiles.has(f))
+                need.add(f);
+        }
+    }
+    await Promise.all([...need].map(async (f) => { const bytes = await artFiles.get(f).read(); const blob = new Blob([bytes], { type: 'image/gif' }); art.set(f, { bmp: await createImageBitmap(blob), url: URL.createObjectURL(blob) }); }));
+    render();
+    draw();
+    if (catalog.counters.length && pieces.length)
+        info.textContent = `Counter art found for ${hit} of ${pieces.length} pieces; the rest use generic counters (other nations need their own module/extension loaded).`;
+}
+// ---- loading files ----
+async function ingest(bytes, name = '') {
+    const z = readZip(bytes);
+    if (z.has('buildFile.xml')) {
+        await ingestModule(z, name);
+        return;
+    }
+    const mp = [...z.keys()].find(k => k.toLowerCase().endsWith('.map'));
+    if (mp) {
+        const id = mp.replace(/\.map$/i, ''), img = z.get(id + '.gif') ?? z.get(id + '.png');
+        if (!img)
+            return;
+        loaded.set(id, { id, data: await parseBoardMap(id, await z.get(mp).read()), image: await createImageBitmap(new Blob([await img.read()])) });
+        return;
+    }
+    const pic = [...z.keys()].find(k => /^bd\w+\.(gif|png)$/i.test(k));
+    if (pic) {
+        const image = await createImageBitmap(new Blob([await z.get(pic).read()]));
+        const id = pic.replace(/\.\w+$/, '');
+        loaded.set(id, { id, data: syntheticBoard(id, image.width, image.height), image });
+        return;
+    }
+    for (const e of z.values()) {
+        const b = await e.read();
+        if (isZip(b))
+            await ingest(b);
+    }
+}
+async function onFiles(files) {
+    info.textContent = 'Reading…';
+    note = '';
+    for (const f of Array.from(files)) {
+        if (/\.json$/i.test(f.name)) {
+            importJson(await f.text(), f.name);
+            continue;
+        }
+        try {
+            await ingest(new Uint8Array(await f.arrayBuffer()), f.name);
+        }
+        catch (e) {
+            info.textContent = `Could not read ${f.name}: ${e}`;
+            return;
+        }
+    }
+    info.innerHTML = esc(`${loaded.size} board(s) loaded${modulesLoaded.length ? '; modules: ' + modulesLoaded.join(', ') : ''}. Choose a mission on the right.`) + note;
+    render();
+    if (catalog.counters.length)
+        await refreshArt();
+}
+// ---- scenario setup ----
+const roleLabel = (r) => r[0].toUpperCase() + r.slice(1);
+const optOf = (r) => scn.options[r][choice[r] ?? 0];
+const foeOf = (r) => scn.roles[0] === r ? scn.roles[1] : scn.roles[0];
+const nameOf = (n) => n === 'USSR' ? 'Russians' : n === 'USA' ? 'Americans' : n;
+function chooseScenario(id) {
+    scn = allScn().find(s => s.id === id) ?? null;
+    pieces = [];
+    armed = null;
+    valid = null;
+    map = null;
+    image = null;
+    bidText = '';
+    varCounts = {};
+    if (!scn)
+        return;
+    choice = { [scn.roles[0]]: 0, [scn.roles[1]]: 0 };
+    setupRole = scn.roles[1];
+    const want = scn.boards.count, ids = [...loaded.keys()].sort();
+    slots = Array.from({ length: want }, (_, i) => (want === 1 && scn.boards.defaultBoard && loaded.has('bd0' + scn.boards.defaultBoard) ? 'bd0' + scn.boards.defaultBoard : ids[i] ?? ''));
+    for (const r of scn.roles)
+        rebuildRole(r);
+}
+function rebuildRole(r) {
+    queueMicrotask(() => { if (catalog.counters.length)
+        refreshArt(); });
+    pieces = pieces.filter(p => p.role !== r);
+    const o = optOf(r), f = parseForce(o.force);
+    for (const s of f.pieces) {
+        const qty = s.qty ?? (varCounts[`${r}:${s.label}`] ??= 10);
+        const n = s.kind === 'mines' ? 1 : qty;
+        for (let i = 0; i < n; i++)
+            pieces.push({ id: nextId++, role: r, nation: o.nation, kind: s.kind, label: s.kind === 'mines' ? `Mines ${s.qty}` : s.label, tag: s.tag, hex: null });
+    }
+}
+function readLayout() {
+    const l = { boardCount: scn?.boards.count ?? 1, ownHalf: {}, ownBoard: {}, exitEdge: ui.exit };
+    if (!scn)
+        return l;
+    const [a, d] = scn.roles;
+    l.ownHalf[d] = ui.half;
+    l.ownHalf[a] = ui.half === 'left' ? 'right' : 'left';
+    if (l.boardCount === 2) {
+        l.ownBoard[d] = ui.ownBoard;
+        l.ownBoard[a] = 1 - ui.ownBoard;
+    }
+    if (l.boardCount === 3)
+        l.sideOwn = ui.sideOwn;
+    return l;
+}
+function buildMap() {
+    if (!scn)
+        return;
+    const bs = slots.map(s => loaded.get(s));
+    if (bs.some(b => !b)) {
+        info.textContent = 'Choose a loaded board for every slot first.';
+        return;
+    }
+    if (new Set(slots).size !== slots.length) {
+        info.textContent = 'Use a different board in each slot.';
+        return;
+    }
+    map = mergeBoards(bs.map(b => b.data));
+    const c = document.createElement('canvas');
+    c.width = map.widthPx;
+    c.height = map.heightPx;
+    bs.forEach((b, i) => c.getContext('2d').drawImage(b.image, 0, i * b.data.heightPx));
+    image = c;
+    canvas.width = c.width;
+    canvas.height = c.height;
+    armed = null;
+    valid = null;
+    picks = [];
+    for (const p of pieces)
+        p.hex = null;
+    render();
+    draw();
+    info.textContent = 'Map built. Pick a counter from the tray, then click a hex to place it.';
+}
+// ---- placement ----
+function problem(h, p) {
+    if (ignoreZones)
+        return null;
+    const k = key(h);
+    if (pieces.some(q => q.hex === k && q.role !== p.role))
+        return 'enemy units are already in that hex';
+    return placementProblem({ map: map, layout: readLayout(), scenario: scn, role: p.role }, h, optOf(p.role));
+}
+function arm(p) {
+    armed = p;
+    valid = null;
+    if (p && map) {
+        valid = new Set();
+        for (const h of map.hexes)
+            if (!problem(h, p))
+                valid.add(key(h));
+    }
+    render();
+    draw();
+}
+function onSetupClick(h) {
+    if (!scn || !map)
+        return;
+    if (armed) {
+        const bad = problem(h, armed);
+        if (bad) {
+            info.innerHTML = `<span class="bad">${esc(h.name)}: ${esc(bad)}</span>`;
+            return;
+        }
+        armed.hex = key(h);
+        const label = armed.label;
+        armed = null;
+        valid = null;
+        render();
+        draw();
+        info.textContent = `${label} placed in ${h.name}.`;
+        return;
+    }
+    const top = [...pieces].reverse().find(p => p.hex === key(h) && p.role === setupRole);
+    if (top) {
+        top.hex = null;
+        arm(top);
+        info.textContent = `Carrying ${top.label}. Click a hex to drop it, or right-click to return it to the tray.`;
+    }
+}
+// ---- drawing ----
+function hexPath(b, h) { const R = colPitch(b) / 1.5; ctx.beginPath(); for (let i = 0; i < 6; i++) {
+    const a = Math.PI / 3 * i, x = h.cx + R * Math.cos(a), y = h.cy + R * Math.sin(a);
+    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+} ctx.closePath(); }
+const shortLabel = (p) => ({ 'Flamethrower': 'FT', 'Demo Charge': 'DC', 'Anti-Tank Rifle': 'ATR', '.50 cal MG': '.50', 'Panzerschreck': 'PzSk', 'Bazooka': 'Baz', 'Panzerfaust': 'PF' }[p.label] ?? (p.kind === 'vehicle' || p.kind === 'gun' ? p.label.slice(0, 9) : p.label));
+function drawCounter(p, x, y) {
+    const a = art.get(artName(p) ?? '');
+    if (a) {
+        const z = p.kind === 'squad' || p.kind === 'vehicle' || p.kind === 'gun' ? 44 : 36;
+        ctx.drawImage(a.bmp, x - z / 2, y - z / 2, z, z);
+        return;
+    }
+    const big = p.kind === 'squad' || p.kind === 'vehicle' || p.kind === 'gun', s = big ? 34 : p.kind === 'leader' ? 28 : 26, col = COLORS[p.nation];
+    ctx.fillStyle = col;
+    ctx.strokeStyle = p.role === scn.roles[0] ? '#fff' : '#111';
+    ctx.lineWidth = 2;
+    ctx.fillRect(x - s / 2, y - s / 2, s, s);
+    ctx.strokeRect(x - s / 2, y - s / 2, s, s);
+    ctx.fillStyle = dark(col) ? '#fff' : '#111';
+    ctx.font = `bold ${big ? 12 : 11}px system-ui`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(shortLabel(p), x, y, s - 2);
+}
+function draw() {
+    if (!map || !image) {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        return;
+    }
+    ctx.drawImage(image, 0, 0);
+    if (showGrid) {
+        ctx.strokeStyle = 'rgba(0,0,0,.25)';
+        ctx.lineWidth = 1;
+        for (const h of map.hexes) {
+            hexPath(map, h);
+            ctx.stroke();
+        }
+    }
+    if (mode === 'setup' && valid) {
+        ctx.fillStyle = 'rgba(80,220,120,.28)';
+        for (const h of map.hexes)
+            if (valid.has(key(h))) {
+                hexPath(map, h);
+                ctx.fill();
+            }
+    }
+    if (hover && !picks.includes(hover)) {
+        hexPath(map, hover);
+        ctx.fillStyle = 'rgba(255,255,255,.25)';
+        ctx.fill();
+    }
+    for (const h of picks) {
+        hexPath(map, h);
+        ctx.fillStyle = 'rgba(255,215,0,.35)';
+        ctx.fill();
+    }
+    if (picks.length === 2) {
+        const [a, c] = picks, los = lineOfSight(map, a, c);
+        ctx.strokeStyle = los.clear ? '#1a7f37' : '#c62828';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(a.cx, a.cy);
+        ctx.lineTo(c.cx, c.cy);
+        ctx.stroke();
+        if (los.blockedAt) {
+            ctx.fillStyle = '#c62828';
+            ctx.beginPath();
+            ctx.arc(los.blockedAt.x, los.blockedAt.y, 7, 0, 7);
+            ctx.fill();
+        }
+    }
+    const byHex = new Map();
+    for (const p of pieces)
+        if (p.hex)
+            (byHex.get(p.hex) ?? byHex.set(p.hex, []).get(p.hex)).push(p);
+    for (const h of map.hexes) {
+        const ps = byHex.get(key(h));
+        if (!ps)
+            continue;
+        ps.slice(-5).forEach((p, i) => drawCounter(p, h.cx - 6 + i * 5, h.cy + 6 - i * 5));
+        if (ps.length > 5) {
+            ctx.fillStyle = '#000';
+            ctx.font = 'bold 11px system-ui';
+            ctx.fillText('×' + ps.length, h.cx + 20, h.cy - 18);
+        }
+    }
+}
+const pos = (e) => { const r = canvas.getBoundingClientRect(); return { x: (e.clientX - r.left) * canvas.width / r.width, y: (e.clientY - r.top) * canvas.height / r.height }; };
+canvas.addEventListener('mousemove', e => {
+    if (!map)
+        return;
+    const p = pos(e);
+    hover = hexAt(map, p.x, p.y);
+    draw();
+    if (!hover)
+        return;
+    if (mode === 'setup' && armed) {
+        const bad = problem(hover, armed);
+        info.innerHTML = `${esc(hover.name)} (${esc(hover.terrainName)}): ` + (bad ? `<span class="bad">${esc(bad)}</span>` : '<span class="good">OK to place here</span>');
+    }
+    else if (picks.length < 2)
+        info.textContent = `${hover.name}: ${hover.terrainName} (TEM ${TEM[hover.terrainClass] ?? 0})`;
+});
+canvas.addEventListener('click', e => {
+    if (!map)
+        return;
+    const p = pos(e), h = hexAt(map, p.x, p.y);
+    if (!h)
+        return;
+    if (mode === 'setup') {
+        onSetupClick(h);
+        return;
+    }
+    picks = picks.length >= 2 ? [h] : [...picks, h];
+    draw();
+    if (picks.length === 2) {
+        const [a, c] = picks, los = lineOfSight(map, a, c);
+        info.textContent = `${a.name} → ${c.name}: range ${hexRange(map, a, c)}, ` + (los.unknown ? 'LOS unknown (no terrain data)' : los.clear ? `LOS clear (${los.hindrances} hindrance)` : `LOS blocked by ${los.blockedAt.terrain}`);
+    }
+});
+canvas.addEventListener('contextmenu', e => { e.preventDefault(); if (armed) {
+    armed = null;
+    valid = null;
+    render();
+    draw();
+    info.textContent = 'Returned to the tray.';
+} });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && armed) {
+    armed = null;
+    valid = null;
+    render();
+    draw();
+} });
+// ---- side panel ----
+function chip(p) {
+    const c = COLORS[p.nation];
+    const a = art.get(artName(p) ?? '');
+    if (a)
+        return `<img class="chip${armed === p ? ' armed' : ''}${p.hex ? ' done' : ''}" data-piece="${p.id}" src="${a.url}" width="40" height="40" style="min-width:0;padding:0;border:0;background:none" title="${esc(p.label)}${p.cost ? ' (' + p.cost + ' pts)' : ''}">`;
+    const cls = 'chip' + (armed === p ? ' armed' : '') + (p.hex ? ' done' : '');
+    return `<span class="${cls}" data-piece="${p.id}" style="background:${c};color:${dark(c) ? '#fff' : '#111'}" title="${esc(p.label)}${p.cost ? ' (' + p.cost + ' pts)' : ''}">${esc(shortLabel(p))}</span>`;
+}
+function render() {
+    const sel = (id, opts, cur) => `<select id="${id}">${opts.map(o => `<option${o === cur ? ' selected' : ''}>${esc(o)}</option>`).join('')}</select>`;
+    let h = `<h3>Mission</h3><select id="scn"><option value="">Choose a scenario…</option>${allScn().map(s => `<option value="${esc(s.id)}"${scn?.id === s.id ? ' selected' : ''}>${esc(s.id)}: ${esc(s.name)}</option>`).join('')}</select>`;
+    if (!scn) {
+        side.innerHTML = h + '<p class="muted">15 scenarios from the Retro rulebook (R-A to R-O).</p>';
+        return;
+    }
+    h += `<div class="box"><b>Boards:</b> ${esc(scn.boards.text)}<br><b>Length:</b> ${esc(scn.length.text)}<br><b>Order:</b> ${esc(scn.order)}<br><b>Victory:</b> ${esc(scn.victory)}${scn.weather ? `<br><b>Weather:</b> ${esc(scn.weather)}` : ''}</div>`;
+    if (scn.balance.length)
+        h += `<div class="box muted"><b>Play balance (optional):</b><br>${scn.balance.map(esc).join('<br>')}</div>`;
+    if (scn.variations?.length)
+        h += `<div class="box muted"><b>Variations:</b><br>${scn.variations.map(esc).join('<br>')}</div>`;
+    if (scn.bid)
+        h += `<h3>Bidding</h3><div class="muted">${esc(scn.bid.winner)} bid (${esc(scn.bid.what)}) plays the ${esc(scn.bid.plays)}.</div><div class="row"><input id="bid1" type="password" size="4" placeholder="P1"><input id="bid2" type="password" size="4" placeholder="P2"><button id="reveal">Reveal</button></div><div>${esc(bidText)}</div>`;
+    h += '<h3>Forces</h3>';
+    for (const r of scn.roles) {
+        const opts = scn.options[r], o = optOf(r);
+        h += `<div class="box"><b>${roleLabel(r)}</b> <select data-opt="${r}">${opts.map((x, i) => `<option value="${i}"${i === (choice[r] ?? 0) ? ' selected' : ''}>${esc(x.label ?? nameOf(x.nation))}</option>`).join('')}</select><br>ELR ${o.elr} · SAN ${o.san}${o.offboard ? ' · <i>not set up on the map</i>' : ''}<br><span class="muted">${esc(o.setup)}</span>`;
+        for (const s of parseForce(o.force).pieces.filter(p => p.qty === null))
+            h += `<div class="row">${esc(s.label)}${s.tag ? ' (' + s.tag + ')' : ''} count: <input type="number" min="0" max="60" size="3" style="width:56px" data-var="${r}:${s.label}" value="${varCounts[`${r}:${s.label}`] ?? 10}"></div>`;
+        h += '</div>';
+    }
+    h += '<h3>Boards</h3>';
+    slots.forEach((s, i) => { h += `<div class="row">${scn.boards.count > 1 ? ['Top', 'Middle', 'Bottom'][scn.boards.count === 2 && i === 1 ? 2 : i] : 'Board'}: ${sel('slot' + i, ['', ...[...loaded.keys()].sort()], s)}</div>`; });
+    const [a, d] = scn.roles;
+    if (scn.boards.count === 1)
+        h += `<div class="row">${roleLabel(d)} owns: ${sel('half', ['left', 'right'], ui.half)} <small>(left = rows A-P, right = R-GG)</small></div>`;
+    if (scn.id === 'R-B')
+        h += `<div class="row">Exit edge: ${sel('exit', ['left', 'right'], ui.exit)}</div>`;
+    if (scn.boards.count === 2)
+        h += `<div class="row">${roleLabel(d)}'s board: ${sel('ownBoard', ['top', 'bottom'], ui.ownBoard === 0 ? 'top' : 'bottom')}</div>`;
+    if (scn.id === 'R-N')
+        h += `<div class="row">Defender's second board: ${sel('sideOwn', ['top', 'bottom'], ui.sideOwn === 0 ? 'top' : 'bottom')}</div>`;
+    h += `<div class="row"><button id="build">${map ? 'Rebuild map (clears placements)' : 'Build map'}</button></div>`;
+    if (map) {
+        h += `<h3>Place counters</h3><div class="row">Setting up: ${sel('role', scn.roles.map(roleLabel), roleLabel(setupRole))} <label><input type="checkbox" id="ign"${ignoreZones ? ' checked' : ''}> ignore zone limits</label></div>`;
+        for (const r of scn.roles) {
+            const o = optOf(r), f = parseForce(o.force), mine = pieces.filter(p => p.role === r), placed = mine.filter(p => p.hex).length;
+            h += `<div class="box"><b>${roleLabel(r)} (${esc(nameOf(o.nation))})</b> ${placed}/${mine.length} placed<br>`;
+            if (o.offboard)
+                h += '<span class="muted">Reserve: enters or drops during play.</span><br>';
+            if (f.points) {
+                const spent = mine.reduce((n, p) => n + (p.cost ?? 0), 0);
+                h += `<div class="row">Squad points: <b class="${spent > f.points ? 'bad' : ''}">${spent}</b> / ${f.points} <select data-buy="${r}">${Object.keys(SQUAD_COST[o.nation]).map(k => `<option value="${k}">${k} (${SQUAD_COST[o.nation][k]})</option>`).join('')}</select><button data-add="${r}">Add</button></div>`;
+            }
+            h += mine.map(chip).join('') + '</div>';
+        }
+        h += `<div class="row"><button id="save">Save setup</button><label>Load setup: <input id="loadjson" type="file" accept=".json"></label></div><small>Click a counter, then a green hex. Click a placed counter to pick it up again; right-click or Esc returns it.</small>`;
+    }
+    side.innerHTML = h;
+}
+side.addEventListener('change', e => {
+    const t = e.target;
+    if (!t)
+        return;
+    if (t.id === 'scn') {
+        chooseScenario(t.value);
+        render();
+        draw();
+        return;
+    }
+    if (t.dataset.opt) {
+        choice[t.dataset.opt] = +t.value;
+        rebuildRole(t.dataset.opt);
+        render();
+        draw();
+        return;
+    }
+    if (t.dataset.var) {
+        varCounts[t.dataset.var] = Math.max(0, +t.value || 0);
+        rebuildRole(t.dataset.var.split(':')[0]);
+        render();
+        draw();
+        return;
+    }
+    if (t.id.startsWith('slot')) {
+        slots[+t.id.slice(4)] = t.value;
+        return;
+    }
+    if (t.id === 'half')
+        ui.half = t.value;
+    if (t.id === 'exit')
+        ui.exit = t.value;
+    if (t.id === 'ownBoard')
+        ui.ownBoard = t.value === 'top' ? 0 : 1;
+    if (t.id === 'sideOwn')
+        ui.sideOwn = t.value === 'top' ? 0 : 2;
+    if (t.id === 'role') {
+        setupRole = t.value.toLowerCase();
+        arm(null);
+    }
+    if (t.id === 'ign')
+        ignoreZones = t.checked;
+    if (t.id === 'loadjson' && t.files?.[0])
+        t.files[0].text().then(loadSetup);
+});
+side.addEventListener('click', e => {
+    const t = e.target;
+    if (t.id === 'build')
+        buildMap();
+    if (t.id === 'save')
+        saveSetup();
+    if (t.id === 'reveal')
+        reveal();
+    if (t.dataset.add) {
+        const r = t.dataset.add, sel = side.querySelector(`select[data-buy="${r}"]`), o = optOf(r);
+        pieces.push({ id: nextId++, role: r, nation: o.nation, kind: 'squad', label: sel.value, hex: null, cost: squadCost(o.nation, sel.value) });
+        render();
+        refreshArt();
+        return;
+    }
+    const c = t.closest('[data-piece]');
+    if (c) {
+        const p = pieces.find(x => x.id === +c.dataset.piece);
+        if (optOf(p.role).offboard) {
+            info.textContent = 'This force does not set up on the map.';
+            return;
+        }
+        if (p.hex)
+            p.hex = null;
+        setupRole = p.role;
+        arm(armed === p ? null : p);
+    }
+});
+function reveal() {
+    const a = +($('bid1')?.value), b = +($('bid2')?.value);
+    if (!scn?.bid || isNaN(a) || isNaN(b))
+        return;
+    let w, note = '';
+    if (a === b) {
+        w = Math.random() < 0.5 ? 1 : 2;
+        note = ' (tied bids: die roll)';
+    }
+    else
+        w = (scn.bid.winner === 'high') === (a > b) ? 1 : 2;
+    bidText = `Player 1 bid ${a}, Player 2 bid ${b}${note}. Player ${w} plays the ${scn.bid.plays}.`;
+    render();
+}
+// ---- custom scenarios ----
+function importScenarios(d, from) {
+    const list = Array.isArray(d) ? d : d.scenarios ?? [d];
+    let n = 0;
+    for (const x of list) {
+        const errs = validateScenario(x);
+        if (errs.length) {
+            note += `<div class="bad">${esc(from)} (${esc(String(x?.id ?? '?'))}) not loaded: ${errs.map(esc).join('; ')}</div>`;
+            continue;
+        }
+        const i = custom.findIndex(c => c.id === x.id);
+        if (i >= 0)
+            custom[i] = x;
+        else if (!SCENARIOS.some(b => b.id === x.id))
+            custom.push(x);
+        else {
+            note += `<div class="bad">Scenario id ${esc(String(x.id))} clashes with a built-in one; rename it.</div>`;
+            continue;
+        }
+        n++;
+    }
+    return n;
+}
+function importJson(text, name) {
+    let d;
+    try {
+        d = JSON.parse(text);
+    }
+    catch (e) {
+        note += `<div class="bad">${esc(name)}: not valid JSON (${esc(String(e))})</div>`;
+        return;
+    }
+    if (d.scenario && d.pieces)
+        loadSetup(text);
+    else {
+        const n = importScenarios(d, name);
+        if (n)
+            note += `<div class="good">Imported ${n} scenario(s) from ${esc(name)}.</div>`;
+    }
+}
+// ---- save / load ----
+function saveSetup() {
+    if (!scn)
+        return;
+    const data = { v: 1, scenario: scn.id, custom: custom.some(c => c.id === scn.id) ? scn : undefined, choice, slots, ui, varCounts, pieces: pieces.map(p => ({ role: p.role, nation: p.nation, kind: p.kind, label: p.label, tag: p.tag, hex: p.hex, cost: p.cost })) };
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 1)], { type: 'application/json' }));
+    a.download = `retro-${scn.id}-setup.json`;
+    a.click();
+}
+function loadSetup(text) {
+    try {
+        const d = JSON.parse(text);
+        if (d.custom)
+            importScenarios(d.custom, 'saved setup');
+        chooseScenario(d.scenario);
+        choice = d.choice;
+        slots = d.slots;
+        ui = d.ui;
+        varCounts = d.varCounts ?? {};
+        buildMap();
+        pieces = d.pieces.map((p) => ({ ...p, id: nextId++ }));
+        render();
+        draw();
+        info.textContent = 'Setup loaded.';
+    }
+    catch (e) {
+        info.textContent = 'Could not load that setup file: ' + e;
+    }
+}
+$('files').addEventListener('change', e => onFiles(e.target.files));
+$('grid').addEventListener('change', e => { showGrid = e.target.checked; draw(); });
+document.querySelectorAll('input[name=mode]').forEach(r => r.addEventListener('change', () => { mode = r.value; picks = []; draw(); }));
+render();
+
+})();
+</script>
+</body></html>
