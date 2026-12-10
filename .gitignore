@@ -1,0 +1,7 @@
+node_modules/
+dist/
+user-assets/
+retro-viewer.html
+*.vmod
+*.vsav
+*.pdf
