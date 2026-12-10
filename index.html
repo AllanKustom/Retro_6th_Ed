@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Retro Tactical - mission setup</title>
+<style>
+  *{box-sizing:border-box}
+  body{font:13px system-ui,sans-serif;margin:0;background:#1d2127;color:#e8e8e8;display:flex;flex-direction:column;height:100vh}
+  header{display:flex;gap:12px;align-items:center;padding:8px 14px;background:#2a3038;flex-wrap:wrap}
+  main{display:flex;flex:1;min-height:0}
+  #left{flex:1;min-width:0;display:flex;flex-direction:column}
+  #info{padding:7px 14px;min-height:30px;background:#232830}
+  #wrap{overflow:auto;flex:1;padding:0 8px 8px}
+  canvas{max-width:100%;height:auto;background:#000;cursor:crosshair;display:block}
+  #side{width:360px;overflow:auto;background:#262b33;padding:10px 12px;border-left:1px solid #3a414b}
+  h3{margin:14px 0 6px;font-size:13px;color:#9fc3ff;text-transform:uppercase;letter-spacing:.04em}
+  h3:first-child{margin-top:0}
+  select,input,button{font:inherit;background:#1d2127;color:#e8e8e8;border:1px solid #4a525e;border-radius:4px;padding:3px 6px}
+  button{cursor:pointer;background:#34506e} button:hover{background:#41648a}
+  select{max-width:100%} .row{display:flex;gap:6px;align-items:center;margin:4px 0;flex-wrap:wrap}
+  small,.muted{opacity:.7} .box{background:#1d2127;border-radius:6px;padding:7px 9px;margin:6px 0;line-height:1.4}
+  .chip{display:inline-block;min-width:34px;text-align:center;padding:3px 5px;margin:2px;border-radius:3px;border:2px solid #0006;cursor:pointer;font-weight:600;font-size:12px}
+  .chip.armed{outline:3px solid #ffd54a} .chip.done{opacity:.35}
+  .bad{color:#ff8a80} .good{color:#8be28b}
+</style></head>
+<body>
+<header>
+  <strong>Retro Tactical</strong>
+  <label>Load your files (boards, Squad Leader module, extensions): <input id="files" type="file" multiple></label>
+  <label><input type="radio" name="mode" value="setup" checked> Setup</label>
+  <label><input type="radio" name="mode" value="inspect"> Inspect (range / LOS)</label>
+  <label><input id="grid" type="checkbox" checked> grid</label>
+  <small>Everything stays in your browser; nothing is uploaded.</small>
+</header>
+<main>
+  <div id="left"><div id="info">Load your Squad Leader boards zip to begin, then choose a mission on the right.</div>
+    <div id="wrap"><canvas id="board" width="1800" height="645"></canvas></div></div>
+  <div id="side"></div>
+</main>
+<script type="module" src="./dist/src/web/main.js"></script>
+</body></html>
