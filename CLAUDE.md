@@ -1,7 +1,7 @@
 # Retro Tactical - project notes
 
 Digital version of Retro 6th ed. (Minden Games), an infantry-first WWII tactical variant of Squad Leader.
-Browser app, TypeScript, no framework. Private repo: the scenario data and rulebook are Minden's, keep it private.
+Browser app, TypeScript, no framework.
 
 ## Commands
 npm install
